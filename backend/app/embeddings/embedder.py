@@ -1,7 +1,26 @@
+"""
+High-Performance Multi-Provider 384-Dimensional Dense Semantic Embedder.
+Architected for Edufeedia's curriculum discovery, NCERT textbook grounding, and RAG retrieval.
+
+Providers:
+1. Cloud AI Provider: OpenAI text-embedding-3-small (native dimensions=384)
+2. Cloud AI Provider: Google Gemini text-embedding-004 (native outputDimensionality=384)
+3. Local Neural Provider: Sentence-Transformers all-MiniLM-L6-v2 (native 384-dim dense vectors)
+4. Calibrated Deterministic Concept Subspace Projector: High-speed, zero-dependency offline & CI fallback
+"""
+
+import os
 import math
 import re
+import json
+import logging
 import hashlib
+import urllib.request
+import urllib.error
+from collections import OrderedDict
 from typing import List, Dict, Any, Optional
+
+logger = logging.getLogger("edufeedia.embedder")
 
 VECTOR_DIMENSION = 384
 
@@ -65,41 +84,115 @@ SEMANTIC_CLUSTERS = {
     }
 }
 
+
 class SemanticEmbedder:
     """
-    384-Dimensional Semantic Dense Sentence Embedder.
-    Supports dynamic Sentence-Transformer neural model loading (e.g. all-MiniLM-L6-v2)
-    with seamless fallback to calibrated 384-d semantic concept subspace projection.
+    Multi-Provider 384-Dimensional Dense Semantic Embedder with Layered Fallbacks:
+    Tier 1: OpenAI text-embedding-3-small (dimensions=384)
+    Tier 2: Google Gemini text-embedding-004 (outputDimensionality=384)
+    Tier 3: Local Neural SentenceTransformer (all-MiniLM-L6-v2)
+    Tier 4: Calibrated Deterministic Concept Subspace Projector (Zero latency offline fallback)
     """
 
     def __init__(self, dim: int = VECTOR_DIMENSION, model_name: str = "all-MiniLM-L6-v2"):
         self.dim = dim
         self.model_name = model_name
+        self.provider = os.getenv("EMBEDDING_PROVIDER", "auto").lower()
+        self.openai_key = os.getenv("OPENAI_API_KEY")
+        self.gemini_key = os.getenv("GEMINI_API_KEY")
+        self.openai_model = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
+        self.gemini_model = os.getenv("GEMINI_EMBEDDING_MODEL", "text-embedding-004")
+        self.timeout_seconds = 8.0
         self._transformer_model = None
         self._is_transformer_active = False
+        self._cache: "OrderedDict[str, List[float]]" = OrderedDict()
+        self.max_cache_size = max(100, int(os.getenv("EMBEDDING_CACHE_MAX_SIZE", "2048")))
 
-        # Operates on deterministic 384-d semantic concept subspace projection for zero-latency cross-platform stability
-        self._transformer_model = None
-        self._is_transformer_active = False
+        # Enable local transformer automatically if explicitly configured
+        if self.provider == "local" or os.getenv("USE_LOCAL_TRANSFORMER", "false").lower() in ("true", "1"):
+            self.enable_local_transformer()
+
+    def enable_local_transformer(self) -> bool:
+        """
+        Dynamically initializes SentenceTransformer on demand if local neural embedding is requested.
+        """
+        if self._is_transformer_active and self._transformer_model is not None:
+            return True
+        try:
+            from sentence_transformers import SentenceTransformer
+            self._transformer_model = SentenceTransformer(self.model_name)
+            self._is_transformer_active = True
+            logger.info(f"Loaded local neural SentenceTransformer: {self.model_name}")
+            return True
+        except Exception as e:
+            logger.warning(f"Could not initialize local SentenceTransformer ({e}). Falling back to concept projector.")
+            self._is_transformer_active = False
+            return False
 
     def _hash_token(self, token: str, seed: int = 0) -> int:
         raw = f"{token}:{seed}".encode('utf-8')
-        return int(hashlib.md5(raw).hexdigest(), 16) % self.dim
+        return int(hashlib.md5(raw, usedforsecurity=False).hexdigest(), 16) % self.dim
 
-    def embed_text(self, text: str) -> List[float]:
-        if not text:
-            return [0.0] * self.dim
+    def _call_openai_embedding(self, text: str) -> Optional[List[float]]:
+        """Invokes OpenAI text-embedding-3-small with native 384-dimensional truncation."""
+        if not self.openai_key:
+            return None
+        truncated = text[:8000]
+        req_data = {
+            "model": self.openai_model,
+            "input": truncated,
+            "dimensions": self.dim
+        }
+        req = urllib.request.Request(
+            "https://api.openai.com/v1/embeddings",
+            data=json.dumps(req_data).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.openai_key}"
+            }
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                vec = data["data"][0]["embedding"]
+                return [round(float(x), 5) for x in vec[:self.dim]]
+        except Exception as e:
+            logger.warning(f"[OpenAI Embedding API unavailable -> falling back]: {e}")
+            return None
 
-        # 1. Neural Transformer Pathway (if available)
-        if self._is_transformer_active and self._transformer_model is not None:
-            try:
-                emb = self._transformer_model.encode(text, convert_to_numpy=True)
-                return [round(float(x), 5) for x in emb.tolist()[:self.dim]]
-            except Exception:
-                pass
+    def _call_gemini_embedding(self, text: str) -> Optional[List[float]]:
+        """Invokes Google Gemini text-embedding-004 with native outputDimensionality=384."""
+        if not self.gemini_key:
+            return None
+        truncated = text[:8000]
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:embedContent?key={self.gemini_key}"
+        req_data = {
+            "model": f"models/{self.gemini_model}",
+            "content": {
+                "parts": [{"text": truncated}]
+            },
+            "outputDimensionality": self.dim
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(req_data).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                vec = data["embedding"]["values"]
+                return [round(float(x), 5) for x in vec[:self.dim]]
+        except Exception as e:
+            logger.warning(f"[Gemini Embedding API unavailable -> falling back]: {e}")
+            return None
 
-        # 2. Calibrated 384-d Semantic Concept Projection Pathway
-
+    def _deterministic_concept_projection(self, text: str) -> List[float]:
+        """
+        Calibrated 384-dimensional dense semantic concept projection pathway.
+        Provides guaranteed sub-millisecond, deterministic embeddings across
+        curriculum topics (Physics, Chemistry, Biology, Math, CS, Space, Pedagogy).
+        """
         text_clean = text.lower()
         tokens = re.findall(r'\b[a-zA-Z0-9_\-\^]+\b', text_clean)
         if not tokens:
@@ -129,7 +222,6 @@ class SemanticEmbedder:
             vec[idx] += 1.8
 
         # 3. Dense Semantic Subspace Projection
-        # Activates dedicated semantic dimensions when matching conceptual synonyms
         for cluster_name, cluster_data in SEMANTIC_CLUSTERS.items():
             start_dim, end_dim = cluster_data["dim_range"]
             cluster_width = end_dim - start_dim
@@ -137,12 +229,10 @@ class SemanticEmbedder:
             for concept in cluster_data["concepts"]:
                 if concept in text_clean:
                     matches += 1
-                    # Spread semantic weight across this cluster's dedicated subspace
                     concept_idx = start_dim + (self._hash_token(concept, seed=5) % cluster_width)
                     vec[concept_idx] += 4.0
 
             if matches > 0:
-                # Add uniform baseline energy across cluster subspace to capture high-level domain
                 cluster_boost = min(3.0, matches * 0.8)
                 for d in range(start_dim, end_dim):
                     vec[d] += cluster_boost
@@ -156,6 +246,86 @@ class SemanticEmbedder:
 
         return vec
 
+    def embed_text(self, text: str) -> List[float]:
+        """
+        Embeds a text string into an authoritative 384-dimensional dense vector.
+        Checks in-memory cache, attempts configured AI provider, and gracefully falls back.
+        """
+        if not text or not text.strip():
+            return [0.0] * self.dim
+
+        # Bounded LRU in-memory cache check
+        cache_key = hashlib.md5(text.strip().encode("utf-8"), usedforsecurity=False).hexdigest()
+        if cache_key in self._cache:
+            self._cache.move_to_end(cache_key)
+            return self._cache[cache_key]
+
+        vec: Optional[List[float]] = None
+
+        # 1. Cloud AI Provider: OpenAI text-embedding-3-small
+        if self.provider in ("openai", "auto") and self.openai_key:
+            vec = self._call_openai_embedding(text)
+
+        # 2. Cloud AI Provider: Google Gemini text-embedding-004
+        if vec is None and self.provider in ("gemini", "auto") and self.gemini_key:
+            vec = self._call_gemini_embedding(text)
+
+        # 3. Local Neural Provider: Sentence-Transformers (all-MiniLM-L6-v2)
+        if vec is None and self._is_transformer_active and self._transformer_model is not None:
+            try:
+                emb = self._transformer_model.encode(text, convert_to_numpy=True)
+                vec = [round(float(x), 5) for x in emb.tolist()[:self.dim]]
+            except Exception as e:
+                logger.warning(f"[Local SentenceTransformer encode error]: {e}")
+
+        # 4. High-Fidelity Calibrated Deterministic Concept Subspace Projector
+        if vec is None:
+            vec = self._deterministic_concept_projection(text)
+
+        # Strict LRU eviction keeps worker memory bounded during horizontal scaling
+        self._cache[cache_key] = vec
+        self._cache.move_to_end(cache_key)
+        while len(self._cache) > self.max_cache_size:
+            self._cache.popitem(last=False)
+        return vec
+
+    def embed_texts(self, texts: List[str]) -> List[List[float]]:
+        """
+        High-throughput batch embedding for rapid paper, video, and dataset ingestion.
+        Utilizes OpenAI batch endpoint when available; otherwise leverages parallel/cached evaluation.
+        """
+        if not texts:
+            return []
+
+        # Batch API optimization with OpenAI
+        if self.provider in ("openai", "auto") and self.openai_key:
+            try:
+                truncated_texts = [t[:8000] for t in texts]
+                req_data = {
+                    "model": self.openai_model,
+                    "input": truncated_texts,
+                    "dimensions": self.dim
+                }
+                req = urllib.request.Request(
+                    "https://api.openai.com/v1/embeddings",
+                    data=json.dumps(req_data).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {self.openai_key}"
+                    }
+                )
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    results = []
+                    for item in sorted(data["data"], key=lambda x: x["index"]):
+                        results.append([round(float(x), 5) for x in item["embedding"][:self.dim]])
+                    return results
+            except Exception as e:
+                logger.warning(f"[OpenAI Batch Embeddings Fallback]: {e}")
+
+        # Default: Process through cached embed_text pipeline
+        return [self.embed_text(t) for t in texts]
+
     def embed_content(
         self,
         title: str,
@@ -164,7 +334,10 @@ class SemanticEmbedder:
         topic: str = "",
         tags: Optional[List[str]] = None
     ) -> List[float]:
-        # Weighted composition: Subject & Topic (3x), Title (2x), Description (1x), Tags (2x)
+        """
+        Produces weighted pedagogical dense representation for a curriculum content item:
+        Subject & Topic (3x), Title (2x), Tags (2x), Description (1x).
+        """
         weighted_chunks = [
             f"{subject} {topic} " * 3,
             f"{title} " * 2,
@@ -180,11 +353,13 @@ class SemanticEmbedder:
         grade_level: int = 10,
         completed_topics: Optional[List[str]] = None
     ) -> List[float]:
+        """Embeds a student learning profile for collaborative and vector-similarity ranking."""
         profile_text = f"{board} Grade {grade_level} {' '.join(interests)} {' '.join(completed_topics or [])}"
         return self.embed_text(profile_text)
 
     @staticmethod
     def cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
+        """Computes cosine similarity between two 384-d vectors, bounded to [0.0, 1.0]."""
         if not vec_a or not vec_b or len(vec_a) != len(vec_b):
             return 0.0
 
@@ -196,21 +371,37 @@ class SemanticEmbedder:
             return 0.0
 
         sim = dot / (norm_a * norm_b)
-        # Bound between [0.0, 1.0] for scoring
         return max(0.0, min(1.0, round(float(sim), 4)))
 
+
+# Authoritative Singleton
 embedder_instance = SemanticEmbedder()
 
+# Convenience Functional Interface
 def embed_text(text: str) -> List[float]:
     return embedder_instance.embed_text(text)
+
+def embed_texts(texts: List[str]) -> List[List[float]]:
+    return embedder_instance.embed_texts(texts)
 
 def embed_query(query: str) -> List[float]:
     return embedder_instance.embed_text(query)
 
-def embed_content(title: str, description: str = "", subject: str = "", topic: str = "", tags: Optional[List[str]] = None) -> List[float]:
+def embed_content(
+    title: str,
+    description: str = "",
+    subject: str = "",
+    topic: str = "",
+    tags: Optional[List[str]] = None
+) -> List[float]:
     return embedder_instance.embed_content(title, description, subject, topic, tags)
 
-def embed_student(interests: List[str], board: str = "CBSE", grade_level: int = 10, completed_topics: Optional[List[str]] = None) -> List[float]:
+def embed_student(
+    interests: List[str],
+    board: str = "CBSE",
+    grade_level: int = 10,
+    completed_topics: Optional[List[str]] = None
+) -> List[float]:
     return embedder_instance.embed_student_profile(interests, board, grade_level, completed_topics)
 
 def cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:

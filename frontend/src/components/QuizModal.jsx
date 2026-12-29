@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { X, CheckCircle2, Trophy, ArrowRight, Loader2, AlertCircle, RefreshCw } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { fetchQuizForContent, submitQuizAttempt } from '../services/api';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 
 export default function QuizModal({ lesson, onClose, onQuizComplete }) {
   const [quiz, setQuiz] = useState(null);
@@ -16,25 +17,7 @@ export default function QuizModal({ lesson, onClose, onQuizComplete }) {
   const [submitting, setSubmitting] = useState(false);
   const [backendResult, setBackendResult] = useState(null);
   const closeBtnRef = useRef(null);
-
-  // Dialog semantics, Escape key listener and body scroll lock
-  useEffect(() => {
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    closeBtnRef.current?.focus();
-
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [onClose]);
+  const dialogRef = useDialogA11y(Boolean(lesson), onClose, closeBtnRef);
 
   useEffect(() => {
     if (lesson?.id) {
@@ -115,6 +98,7 @@ export default function QuizModal({ lesson, onClose, onQuizComplete }) {
       }}
     >
       <div
+        ref={dialogRef}
         className="glass-panel"
         style={{
           width: '100%',

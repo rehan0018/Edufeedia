@@ -1,8 +1,10 @@
 import logging
 import math
+import os
 import re
 import time
 import hashlib
+from collections import OrderedDict
 from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
@@ -16,8 +18,9 @@ from app.core.age_policy import StudentAgePolicy
 
 logger = logging.getLogger(__name__)
 
-# Persistent in-memory cache for embeddings to prevent duplicate computation
-_CHUNK_EMBEDDING_CACHE: Dict[str, List[float]] = {}
+# Bounded LRU cache prevents unbounded memory growth across horizontally scaled workers
+_RAG_EMBED_CACHE_MAX_SIZE = max(128, int(os.getenv("RAG_EMBED_CACHE_MAX_SIZE", "1024")))
+_CHUNK_EMBEDDING_CACHE: "OrderedDict[str, List[float]]" = OrderedDict()
 
 class RAGEngine:
     """
@@ -230,8 +233,8 @@ class RAGEngine:
         SocraticPolicy.trace_ai_request(
             student_id=student_id,
             query=question,
-            model=response.get("model", "gpt-4o-mini"),
-            provider=response.get("provider", "openai"),
+            model=response.get("model", "edufeedia-deterministic-v1"),
+            provider=response.get("provider", "local_socratic"),
             retrieved_count=len(top_chunks),
             prompt_tokens=len(assembled_context) // 4,
             completion_tokens=len(audit_res["response_text"]) // 4,
@@ -258,7 +261,21 @@ class RAGEngine:
 
         return response
 
-    _chunk_embedding_cache: Dict[str, Any] = {}
+    _chunk_embedding_cache: "OrderedDict[str, Any]" = _CHUNK_EMBEDDING_CACHE
+
+    @classmethod
+    def _cache_get(cls, key: str) -> Optional[Any]:
+        val = cls._chunk_embedding_cache.get(key)
+        if val is not None:
+            cls._chunk_embedding_cache.move_to_end(key)
+        return val
+
+    @classmethod
+    def _cache_set(cls, key: str, value: Any) -> None:
+        cls._chunk_embedding_cache[key] = value
+        cls._chunk_embedding_cache.move_to_end(key)
+        while len(cls._chunk_embedding_cache) > _RAG_EMBED_CACHE_MAX_SIZE:
+            cls._chunk_embedding_cache.popitem(last=False)
 
     @classmethod
     def _calculate_evidence_score(
@@ -290,13 +307,12 @@ class RAGEngine:
             best_chunk, rrf_raw = top_chunks[0]
             chunk_text = best_chunk.get("text", "")
             
-            # Efficient chunk embedding reuse via content hash caching
+            # Efficient chunk embedding reuse via bounded LRU cache
             chunk_hash = hashlib.sha256(f"{best_chunk.get('doc_id')}|{chunk_text[:400]}".encode()).hexdigest()
-            if chunk_hash in cls._chunk_embedding_cache:
-                chunk_vec = cls._chunk_embedding_cache[chunk_hash]
-            else:
+            chunk_vec = cls._cache_get(chunk_hash)
+            if chunk_vec is None:
                 chunk_vec = embed_content(best_chunk.get("topic", ""), chunk_text[:400], best_chunk.get("subject", ""), best_chunk.get("section", ""))
-                cls._chunk_embedding_cache[chunk_hash] = chunk_vec
+                cls._cache_set(chunk_hash, chunk_vec)
 
             sim = cosine_similarity(q_vec, chunk_vec)
             semantic_sim = max(0.0, min(1.0, (sim + 1.0) / 2.0 if sim < 0 else sim))
@@ -324,11 +340,10 @@ class RAGEngine:
         if current_lesson:
             lesson_text = f"{current_lesson.title} {current_lesson.topic} {current_lesson.description or ''}"
             lesson_hash = hashlib.sha256(f"{current_lesson.id}|{lesson_text[:400]}".encode()).hexdigest()
-            if lesson_hash in cls._chunk_embedding_cache:
-                lesson_vec = cls._chunk_embedding_cache[lesson_hash]
-            else:
+            lesson_vec = cls._cache_get(lesson_hash)
+            if lesson_vec is None:
                 lesson_vec = embed_content(current_lesson.title, lesson_text[:400], current_lesson.subject or "", current_lesson.topic or "")
-                cls._chunk_embedding_cache[lesson_hash] = lesson_vec
+                cls._cache_set(lesson_hash, lesson_vec)
             raw_l_sim = cosine_similarity(q_vec, lesson_vec)
             lesson_sim = max(0.0, min(1.0, raw_l_sim))
 
@@ -367,34 +382,8 @@ class RAGEngine:
 
     @classmethod
     def _ensure_curriculum_fixtures_seeded(cls, db: Session) -> None:
-        """Auto-populates CurriculumChunk database records from fixtures if the table is empty."""
-        try:
-            from tests.fixtures.curriculum_corpus import CURRICULUM_DOCUMENT_CORPUS
-            existing_ids = {c[0] for c in db.query(CurriculumChunk.id).all()}
-            added = False
-            for item in CURRICULUM_DOCUMENT_CORPUS:
-                if item["doc_id"] not in existing_ids:
-                    vec = embed_content(item["topic"], item["text"], item["subject"], item["section"])
-                    chunk = CurriculumChunk(
-                        id=item["doc_id"],
-                        board="CBSE",
-                        grade_level=item.get("grade", 10),
-                        subject=item["subject"],
-                        topic=item["topic"],
-                        chapter=item["topic"],
-                        section=item["section"],
-                        source_doc=f"NCERT {item['subject']} Class {item.get('grade', 10)}",
-                        source_url=f"https://ncert.nic.in/textbook/{item['subject'].lower()}",
-                        chunk_text=item["text"],
-                        chunk_index=0,
-                        embedding=vec
-                    )
-                    db.add(chunk)
-                    added = True
-            if added:
-                db.commit()
-        except Exception as e:
-            logger.debug("[RAG Fixture Seeding Skipped]: %s", e)
+        """Deprecated: runtime fixture seeding is disabled to protect production RAG integrity."""
+        return None
 
     @classmethod
     def _hybrid_retrieve_chunks(
@@ -464,10 +453,10 @@ class RAGEngine:
                 # True pgvector cosine distance query if pgvector is active
                 dense_chunks = base_q.order_by(CurriculumChunk.embedding.cosine_distance(query_vec)).limit(20).all()
             except Exception:
-                # Application-level vector similarity for SQLite / in-memory DB
-                candidates = base_q.limit(100).all()
+                # Application-level vector similarity for SQLite / in-memory DB (deterministic ordering)
+                candidates = base_q.order_by(CurriculumChunk.created_at.desc(), CurriculumChunk.id.asc()).limit(200).all()
                 if not candidates:
-                    candidates = db.query(CurriculumChunk).limit(50).all()
+                    return []
                 scored_dense = []
                 for chk in candidates:
                     vec = chk.embedding if chk.embedding else embed_content(chk.topic, chk.chunk_text, chk.subject, chk.section)

@@ -11,7 +11,16 @@ __pycache__
 *.sqlite3
 node_modules
 frontend/dist
+backend/tests
 backend/app/static/assets
+backend/app/static/app.js
+backend/app/static/style.css
+backend/scripts/seed_demo_data.py
+seed.py
+demo
+*.mp4
+*.bat
+*.docx
 *.xlsx
 .venv
 venv

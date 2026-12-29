@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Trophy, Flame, TrendingUp, Users, Target, ShieldCheck, Sparkles, Award, ArrowUpRight } from 'lucide-react';
 import { fetchWeeklyChallenge, fetchClassLeaderboard, fetchMyPersonalGrowth } from '../services/api';
+import { SkeletonBlock, SkeletonList } from './Skeleton';
+import StateMessage from './StateMessage';
 
 export default function ClassChallenges() {
   const [challenge, setChallenge] = useState(null);
@@ -34,9 +36,10 @@ export default function ClassChallenges() {
 
   if (loading) {
     return (
-      <div style={{ textAlign: 'center', padding: '80px 0', color: 'var(--text-secondary)' }}>
-        <div className="spinner" style={{ margin: '0 auto 16px auto' }}></div>
-        <p>Loading Class Challenge Leaderboard & Growth Metrics...</p>
+      <div style={{ maxWidth: '1000px', margin: '0 auto', padding: '24px 16px' }}>
+        <SkeletonBlock width="42%" height="32px" style={{ marginBottom: '10px' }} />
+        <SkeletonBlock width="65%" height="16px" style={{ marginBottom: '24px' }} />
+        <SkeletonList count={3} rowHeight="120px" label="Loading Class Challenge Leaderboard..." />
       </div>
     );
   }
@@ -57,15 +60,14 @@ export default function ClassChallenges() {
       </div>
 
       {error && (
-        <div style={{
-          padding: '14px 18px',
-          borderRadius: 'var(--radius-md)',
-          background: 'rgba(255, 122, 89, 0.12)',
-          border: '1px solid var(--accent-coral)',
-          color: 'var(--accent-coral)',
-          marginBottom: '24px'
-        }}>
-          {error}
+        <div style={{ marginBottom: '24px' }}>
+          <StateMessage
+            variant="error"
+            title="Could not load class challenges"
+            description={error}
+            actionLabel="Retry"
+            onAction={loadChallengeData}
+          />
         </div>
       )}
 

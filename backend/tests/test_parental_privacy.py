@@ -128,10 +128,17 @@ class TestParentalPrivacyAndConsent(unittest.TestCase):
         act_percentages = [a["percentage"] for a in st_data["activity_breakdown"]]
         self.assertIn(round(sum(act_percentages)), [0, 100])
 
-        # 3. Update screen time policy
+        # 3. Update screen time policy (requires server-verified parent step-up PIN token)
+        from app.models.models import User
+        from app.core.security import create_parent_verified_token
+        parent_user = self.db.query(User).filter(User.email == "parent@gmail.com").first()
+        step_up_headers = {
+            **self.parent_headers,
+            "X-Parent-Verified-Token": create_parent_verified_token(parent_user),
+        }
         pol_res = client.post(
             f"/api/v1/parents/student/{student_id}/screen-time/policy",
-            headers=self.parent_headers,
+            headers=step_up_headers,
             json={
                 "daily_limit_minutes": 120,
                 "curfew_enabled": True,

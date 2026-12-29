@@ -1,34 +1,47 @@
 """
 Reusable Tenant Scope Engine.
-Applies strict, multi-tenant relational isolation filters across SQLAlchemy queries.
-Guarantees that school-level administrators and educators cannot access foreign school records.
+Applies strict, default-deny multi-tenant relational isolation filters across SQLAlchemy queries.
+Guarantees that school-level administrators and educators cannot access foreign school records,
+and unassigned staff (school_id=NULL) see zero tenant-owned rows.
 """
 
-from typing import Any, Optional
+from typing import Any
+from sqlalchemy import false
 from sqlalchemy.orm import Query, Session
+
 from app.models.models import (
-    User, StudentProfile, ContentItem, Quiz, QuizAttempt,
-    UserInteraction, SpacedRepetitionSchedule, ClassAssignment,
-    SchoolClass, Flashcard, TopicMastery
+    ClassAssignment,
+    ContentItem,
+    Quiz,
+    QuizAttempt,
+    SchoolClass,
+    SpacedRepetitionSchedule,
+    StudentProfile,
+    TopicMastery,
+    User,
+    UserInteraction,
 )
+
 
 class TenantScope:
     @staticmethod
     def apply(query: Query, model: Any, user: User) -> Query:
         """
-        Applies tenant-scoped filtering to a query based on caller's role and school_id.
-        Super-admins and platform admins have global visibility.
-        School administrators and teachers are strictly bound to their school_id.
+        Applies default-deny tenant-scoped filtering based on caller's role and school_id.
+        Platform admins ('admin', 'super_admin') have global visibility.
+        School administrators and teachers are strictly bound to their school_id;
+        missing school_id fails closed to an empty result set.
         """
-        if user.role in ["super_admin", "admin"]:
+        if user.role in ("super_admin", "admin"):
             return query
 
         school_id = user.school_id
         if not school_id:
-            # Unassigned staff have access only to global resources (where school_id is NULL)
-            if hasattr(model, "school_id"):
+            # Independent students/parents (no school affiliation) may only read global catalog items (school_id IS NULL).
+            # Unassigned staff (teacher/school_admin/etc.) strictly fail closed across ALL models (C7).
+            if user.role in ("student", "parent") and model in (ContentItem, Quiz):
                 return query.filter(model.school_id == None)
-            return query
+            return query.filter(false())
 
         if model == User:
             return query.filter(User.school_id == school_id)
@@ -63,7 +76,8 @@ class TenantScope:
         elif hasattr(model, "school_id"):
             return query.filter((model.school_id == school_id) | (model.school_id == None))
 
-        return query
+        # Unknown model without explicit tenant scoping -> fail closed
+        return query.filter(false())
 
     @classmethod
     def users(cls, db: Session, user: User) -> Query:

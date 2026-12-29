@@ -172,7 +172,8 @@ class TestAuditHardening(unittest.TestCase):
             }]
         }
         with patch("os.getenv", return_value="test_live_key_xyz"), \
-             patch("requests.get", return_value=mock_search_res):
+             patch("app.discovery.youtube_search.httpx.Client") as mock_client_cls:
+            mock_client_cls.return_value.__enter__.return_value.get.return_value = mock_search_res
             candidates = YouTubeDiscoveryAdapter.search_candidates(
                 query="quadratic equations",
                 topic="Quadratic Equations",

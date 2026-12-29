@@ -52,13 +52,17 @@ Traditional open internet search exposes K-12 students to unvetted material, alg
 
 ## 2. Key Features and Capabilities
 
-- **Multi-Provider Socratic AI Tutor**: Hybrid RAG (Dense Vector + Okapi BM25 + Reciprocal Rank Fusion) backed by OpenAI, Google Gemini, and a zero-latency deterministic local fallback.
+- **Multi-Provider Socratic AI Tutor**: Hybrid RAG (Dense Vector + Okapi BM25 + Reciprocal Rank Fusion) backed by OpenAI, Google Gemini, and a deterministic local fallback.
 - **Anti-Answer Socratic Safeguards**: AI responses actively detect when a student is asking for homework answers and transform them into interactive guiding questions.
-- **SuperMemo SM-2 Spaced Repetition**: Dynamic interval scheduling automatically flags weak topics and queues personalized flashcards before memory decay occurs.
-- **Parental Screen Time & Policy Center**: Real-time screen time monitoring, subject distribution metrics, bedtime curfew locks, and early intervention alerts.
-- **Fail-Closed Safety Gate Architecture**: Every model token passes through real-time safety classification. If the safety auditor is unreachable, the system fails closed rather than delivering uninspected outputs.
-- **Teacher and School Analytics**: Multi-tenant dashboards tracking class mastery, attendance engagement, weak topics, and assignment completion.
-- **Session Revocation with Redis Blacklist**: Instant session revocation and token invalidation on logout.
+- **SuperMemo SM-2 Spaced Repetition**: Dynamic interval scheduling automatically flags weak topics and queues personalized flashcards (via the Flashcards active-recall screen) before memory decay occurs.
+- **Parental Screen Time, PIN Gate & Policy Center**: Real-time server-authoritative screen time monitoring, bedtime curfew locks, server-side PIN lockout & step-up tokens, safety incident alerts, and a read-only transparency log.
+- **Fail-Closed Whole-Response Safety Gate**: Non-streaming model responses pass through whole-text safety classification before delivery. If the safety auditor is unreachable, the system fails closed rather than delivering uninspected outputs.
+- **Scoped Kids Mode & Device Protection**: Separate short-lived kids tokens isolate child sessions from parent APIs, and the Chrome MV3 extension authenticates with pairing tokens and logs domains only.
+- **Teacher, School Admin & Privacy Workflows**: Multi-tenant dashboards, URL ingestion submit & safety-review workflow, invitation activation (`/activate`) and password reset (`/reset-password`) deep links, and a self-service Privacy & Consent Center (`/privacy`).
+- **Session Lifecycle & Revocation**: Short-lived access tokens (15m) paired with rotating refresh tokens (7d) and instant Redis revocation on logout (`/auth/logout`).
+- **Feature-Flagged Integrations**: Google OAuth (`GOOGLE_OAUTH_ENABLED=false`) and the Visual Homework Solver (`VISUAL_SOLVER_ENABLED=false`) remain disabled by default until credentials and vision-model backends are provisioned.
+
+> **Engineering Note**: Ranking uses a weighted pedagogical heuristic with SM-2 decay factors (not a trained GBDT model yet). Embeddings use OpenAI/Gemini/SentenceTransformers when configured/installed, falling back to a deterministic 384-dim concept projection. DPDP Act 2023 observations describe engineering controls only and do not constitute legal advice.
 
 ---
 

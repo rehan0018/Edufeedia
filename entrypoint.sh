@@ -11,11 +11,14 @@ if 'postgresql' in db_url or 'postgres' in db_url:
     try:
         import psycopg2
         p = urlparse(db_url)
-        user = p.username or 'postgres'
-        password = p.password or 'postgres'
+        user = p.username
+        password = p.password
         host = p.hostname or 'localhost'
         port = p.port or 5432
         dbname = p.path.lstrip('/') or 'edufeedia'
+        if not user or not password:
+            print('Database URL must include explicit username and password.')
+            sys.exit(1)
 
         for attempt in range(1, 31):
             try:
@@ -30,10 +33,14 @@ if 'postgresql' in db_url or 'postgres' in db_url:
         sys.exit(1)
     except ImportError:
         pass
-" || true
+"
 
 echo "Running Alembic baseline migrations..."
-python -m alembic upgrade head || true
+if [ "${ALLOW_MIGRATION_FAILURE:-false}" = "true" ]; then
+    python -m alembic upgrade head || echo "WARNING: Migration failed but ALLOW_MIGRATION_FAILURE=true"
+else
+    python -m alembic upgrade head
+fi
 
 echo "Starting Edufeedia API..."
 exec "$@"

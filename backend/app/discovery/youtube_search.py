@@ -5,11 +5,15 @@ and provides an authoritative fallback knowledge bank of vetted educational chan
 (Khan Academy India, Physics Wallah, Veritasium, CrashCourse, 3Blue1Brown, NCERT Official).
 """
 
+import datetime
+import hashlib
+import json
 import os
 import re
-import requests
+import httpx
 from typing import List, Dict, Any, Optional
 from app.core.logging_config import logger
+from app.core.redis_client import redis_client
 
 
 def infer_video_educational_context(
@@ -297,106 +301,133 @@ class YouTubeDiscoveryAdapter:
         api_key = os.getenv("YOUTUBE_API_KEY")
         candidates = []
 
+        cache_sig = f"{topic.strip().lower()}|{grade_level}|{(subject or '').lower()}|{(board or '').lower()}|{language.lower()}|{min(max_results, 15)}"
+        cache_key = "yt:search:" + hashlib.sha256(cache_sig.encode("utf-8")).hexdigest()[:24]
+
         if api_key and not api_key.startswith("mock_"):
             try:
-                # Stage 1: Live candidate search via YouTube Data API v3
-                search_url = "https://www.googleapis.com/youtube/v3/search"
-                q_terms = [topic, f"Class {grade_level}"]
-                if subject and subject.lower() not in ["general", "all"]:
-                    q_terms.append(subject)
-                q_terms.extend(["educational explanation", board or "CBSE"])
+                cached = redis_client.get(cache_key)
+                if cached:
+                    return json.loads(cached)[:max_results]
+            except Exception:
+                pass
 
-                search_params = {
-                    "key": api_key,
-                    "part": "snippet",
-                    "q": " ".join(q_terms),
-                    "type": "video",
-                    "videoEmbeddable": "true",
-                    "videoCategoryId": "27",  # Education category
-                    "safeSearch": "strict",   # Mandatory for minor safety
-                    "maxResults": min(max_results, 15)
-                }
-                search_res = requests.get(search_url, params=search_params, timeout=5)
-                if search_res.status_code == 200:
-                    search_items = search_res.json().get("items", [])
-                    video_ids = [item["id"]["videoId"] for item in search_items if "id" in item and "videoId" in item["id"]]
+            # Daily quota guard (default 9,000 units/day; search.list costs 100 units)
+            raw_limit = os.getenv("YOUTUBE_DAILY_QUOTA_LIMIT", "9000")
+            try:
+                daily_quota_limit = int(raw_limit)
+            except (TypeError, ValueError):
+                daily_quota_limit = 9000
+            quota_key = f"yt:quota:{datetime.date.today().isoformat()}"
+            used_raw = redis_client.get(quota_key)
+            used_units = int(used_raw) if (used_raw and str(used_raw).isdigit()) else 0
+            if used_units + 100 > daily_quota_limit:
+                logger.warning("YouTube daily API quota guard reached (%s/%s). Using vetted catalog.", used_units, daily_quota_limit)
+            else:
+                try:
+                    # Stage 1: Live candidate search via YouTube Data API v3
+                    search_url = "https://www.googleapis.com/youtube/v3/search"
+                    q_terms = [topic, f"Class {grade_level}"]
+                    if subject and subject.lower() not in ["general", "all"]:
+                        q_terms.append(subject)
+                    q_terms.extend(["educational explanation", board or "CBSE"])
 
-                    # Stage 2: Batch query /videos endpoint to retrieve authentic duration, views, captions
-                    video_details_map: Dict[str, Dict[str, Any]] = {}
-                    if video_ids:
-                        try:
-                            videos_url = "https://www.googleapis.com/youtube/v3/videos"
-                            videos_params = {
-                                "key": api_key,
-                                "part": "snippet,contentDetails,statistics",
-                                "id": ",".join(video_ids[:15])
-                            }
-                            videos_res = requests.get(videos_url, params=videos_params, timeout=5)
-                            if videos_res.status_code == 200:
-                                for v_item in videos_res.json().get("items", []):
-                                    video_details_map[v_item["id"]] = v_item
-                        except Exception as e_v:
-                            logger.warning(f"YouTube /videos details batch lookup failed: {e_v}")
+                    search_params = {
+                        "key": api_key,
+                        "part": "snippet",
+                        "q": " ".join(q_terms),
+                        "type": "video",
+                        "videoEmbeddable": "true",
+                        "videoCategoryId": "27",  # Education category
+                        "safeSearch": "strict",   # Mandatory for minor safety
+                        "maxResults": min(max_results, 15)
+                    }
+                    with httpx.Client(timeout=5.0) as client:
+                        redis_client.incrby(quota_key, 100, ttl_seconds=86400)
+                        search_res = client.get(search_url, params=search_params)
+                        if search_res.status_code == 200:
+                            search_items = search_res.json().get("items", [])
+                            video_ids = [item["id"]["videoId"] for item in search_items if "id" in item and "videoId" in item["id"]]
 
-                    for item in search_items:
-                        vid_id = item["id"].get("videoId")
-                        if not vid_id:
-                            continue
-                        snip = item.get("snippet", {})
-                        detail = video_details_map.get(vid_id, {})
-                        content_details = detail.get("contentDetails", {})
-                        statistics = detail.get("statistics", {})
+                            # Stage 2: Batch query /videos endpoint to retrieve authentic duration, views, captions
+                            video_details_map: Dict[str, Dict[str, Any]] = {}
+                            if video_ids:
+                                try:
+                                    redis_client.incrby(quota_key, 1, ttl_seconds=86400)
+                                    videos_url = "https://www.googleapis.com/youtube/v3/videos"
+                                    videos_params = {
+                                        "key": api_key,
+                                        "part": "snippet,contentDetails,statistics",
+                                        "id": ",".join(video_ids[:15])
+                                    }
+                                    videos_res = client.get(videos_url, params=videos_params)
+                                    if videos_res.status_code == 200:
+                                        for v_item in videos_res.json().get("items", []):
+                                            video_details_map[v_item["id"]] = v_item
+                                except Exception as e_v:
+                                    logger.warning(f"YouTube /videos details batch lookup failed: {e_v}")
 
-                        # Real duration parsed from ISO 8601 string (e.g. PT8M32S)
-                        raw_duration = content_details.get("duration", "")
-                        duration_mins = parse_iso8601_duration(raw_duration) if raw_duration else 8
+                            for item in search_items:
+                                vid_id = item["id"].get("videoId")
+                                if not vid_id:
+                                    continue
+                                snip = item.get("snippet", {})
+                                detail = video_details_map.get(vid_id, {})
+                                content_details = detail.get("contentDetails", {})
+                                statistics = detail.get("statistics", {})
 
-                        # Real view count and caption status
-                        raw_views = statistics.get("viewCount")
-                        view_count = int(raw_views) if raw_views and str(raw_views).isdigit() else 0
-                        has_captions = content_details.get("caption") == "true"
+                                raw_duration = content_details.get("duration", "")
+                                duration_mins = parse_iso8601_duration(raw_duration) if raw_duration else 8
 
-                        # Detect actual audio language if declared
-                        detected_lang = (
-                            detail.get("snippet", {}).get("defaultAudioLanguage") or
-                            detail.get("snippet", {}).get("defaultLanguage") or
-                            language
-                        )[:2].lower()
+                                raw_views = statistics.get("viewCount")
+                                view_count = int(raw_views) if raw_views and str(raw_views).isdigit() else 0
+                                has_captions = content_details.get("caption") == "true"
 
-                        vid_title = snip.get("title", "")
-                        vid_desc = snip.get("description", "")
-                        edu_ctx = infer_video_educational_context(
-                            title=vid_title,
-                            description=vid_desc,
-                            default_topic=topic,
-                            requested_subject=subject,
-                            requested_board=board,
-                            requested_grade=grade_level
-                        )
+                                detected_lang = (
+                                    detail.get("snippet", {}).get("defaultAudioLanguage") or
+                                    detail.get("snippet", {}).get("defaultLanguage") or
+                                    language
+                                )[:2].lower()
 
-                        candidates.append({
-                            "id": f"yt-{vid_id}",
-                            "title": vid_title,
-                            "description": vid_desc,
-                            "source_url": f"https://www.youtube.com/watch?v={vid_id}",
-                            "embed_url": f"https://www.youtube.com/embed/{vid_id}",
-                            "creator_name": snip.get("channelTitle", "Independent Educator"),
-                            "creator_id": snip.get("channelId", ""),
-                            "channel_title": snip.get("channelTitle", ""),
-                            "topic": edu_ctx["topic"],
-                            "subject": edu_ctx["subject"],
-                            "grade_level": edu_ctx["grade_level"],
-                            "board": edu_ctx["board"],
-                            "language": detected_lang,
-                            "duration_minutes": duration_mins,
-                            "view_count": view_count,
-                            "has_captions": has_captions,
-                            "has_transcript": has_captions,
-                            "transcript_summary": None,  # Transparent: raw description is not a transcript
-                            "metadata_source": "youtube_data_api_v3"
-                        })
-            except Exception as e:
-                logger.warning(f"YouTube Live API query failed: {e}. Falling back to vetted knowledge bank.")
+                                vid_title = snip.get("title", "")
+                                vid_desc = snip.get("description", "")
+                                edu_ctx = infer_video_educational_context(
+                                    title=vid_title,
+                                    description=vid_desc,
+                                    default_topic=topic,
+                                    requested_subject=subject,
+                                    requested_board=board,
+                                    requested_grade=grade_level
+                                )
+
+                                candidates.append({
+                                    "id": f"yt-{vid_id}",
+                                    "title": vid_title,
+                                    "description": vid_desc,
+                                    "source_url": f"https://www.youtube.com/watch?v={vid_id}",
+                                    "embed_url": f"https://www.youtube.com/embed/{vid_id}",
+                                    "creator_name": snip.get("channelTitle", "Independent Educator"),
+                                    "creator_id": snip.get("channelId", ""),
+                                    "channel_title": snip.get("channelTitle", ""),
+                                    "topic": edu_ctx["topic"],
+                                    "subject": edu_ctx["subject"],
+                                    "grade_level": edu_ctx["grade_level"],
+                                    "board": edu_ctx["board"],
+                                    "language": detected_lang,
+                                    "duration_minutes": duration_mins,
+                                    "view_count": view_count,
+                                    "has_captions": has_captions,
+                                    "has_transcript": has_captions,
+                                    "transcript_summary": None,
+                                    "metadata_source": "youtube_data_api_v3"
+                                })
+                            if candidates:
+                                try:
+                                    redis_client.setex(cache_key, 86400, json.dumps(candidates))
+                                except Exception:
+                                    pass
+                except Exception as e:
+                    logger.warning(f"YouTube Live API query failed: {e}. Falling back to vetted knowledge bank.")
 
         if not candidates:
             # Vetted Knowledge Bank fallback

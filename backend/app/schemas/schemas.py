@@ -1,13 +1,23 @@
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import List, Optional, Dict, Any
 import datetime
 from datetime import date
+
+def _normalize_email_value(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return v
+    return v.strip().lower()
+
+def _validate_password_bytes(v: str) -> str:
+    if len(v.encode("utf-8")) > 72:
+        raise ValueError("Password must not exceed 72 bytes.")
+    return v
 
 # --- AUTH SCHEMAS ---
 
 class UserRegister(BaseModel):
     email: EmailStr
-    password: str = Field(..., min_length=6)
+    password: str = Field(..., min_length=8, max_length=72)
     first_name: str
     last_name: str
     role: str = Field(default="student", pattern="^(student|parent|teacher|school_admin)$")
@@ -20,15 +30,31 @@ class UserRegister(BaseModel):
     class_id: Optional[str] = None
     parent_email: Optional[EmailStr] = None # For guardian link flow
 
+    @field_validator("email", "parent_email", mode="before")
+    @classmethod
+    def _norm_email(cls, v):
+        return _normalize_email_value(v)
+
+    @field_validator("password")
+    @classmethod
+    def _pw_bytes(cls, v):
+        return _validate_password_bytes(v)
+
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _norm_email(cls, v):
+        return _normalize_email_value(v)
 
 class Token(BaseModel):
     access_token: str
     token_type: str
     role: str
     user_id: str
+    refresh_token: Optional[str] = None
     user: Optional['UserOut'] = None
 
 class TokenData(BaseModel):
@@ -600,20 +626,33 @@ class ScreenTimeAnalyticsOut(BaseModel):
 
 class ParentRegister(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(..., min_length=8, max_length=72)
     first_name: str
     last_name: str
-    parent_pin: Optional[str] = Field(None, min_length=4, max_length=6)
+    parent_pin: Optional[str] = Field(None, min_length=4, max_length=6, pattern=r"^\d{4,6}$")
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _norm_email(cls, v):
+        return _normalize_email_value(v)
+
+    @field_validator("password")
+    @classmethod
+    def _pw_bytes(cls, v):
+        return _validate_password_bytes(v)
 
 class ParentPinSet(BaseModel):
-    pin: str = Field(..., min_length=4, max_length=6)
+    pin: str = Field(..., min_length=4, max_length=6, pattern=r"^\d{4,6}$")
+    old_pin: Optional[str] = None
 
 class ParentPinVerify(BaseModel):
-    pin: str
+    pin: str = Field(..., min_length=1, max_length=12)
 
 class ParentPinOut(BaseModel):
     verified: bool
     message: str
+    step_up_token: Optional[str] = None
+    locked_until_seconds: Optional[int] = None
 
 class ChildProfileCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=50)

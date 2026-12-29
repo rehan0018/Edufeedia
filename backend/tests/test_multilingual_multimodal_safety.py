@@ -197,9 +197,22 @@ class TestMultilingualAndMultimodalSafetyEcosystem(unittest.TestCase):
         self.assertGreaterEqual(stats_res.json()["quarantined_count"], 1)
 
     def test_04_device_protection_and_real_incident_database(self):
-        """Tests device-wide protection URL interception, SafeSearch enforcement, and real incident logging."""
+        """Tests device-wide protection URL interception with pairing token, SafeSearch enforcement, and real incident logging."""
+        # Unauthenticated calls must be rejected (C4)
+        self.assertEqual(
+            client.post("/api/v1/device-protection/verify-url", json={"url": "https://en.wikipedia.org/wiki/Photosynthesis"}).status_code,
+            401,
+        )
+        pair_res = client.post(
+            "/api/v1/device-protection/pair",
+            headers=self.parent_headers,
+            json={"student_user_id": self.student_id},
+        )
+        self.assertEqual(pair_res.status_code, 200, pair_res.text)
+        dev_headers = {"Authorization": f"Bearer {pair_res.json()['device_token']}"}
+
         # A. Verified Educational domain -> ALLOW
-        edu_check = client.post("/api/v1/device-protection/verify-url", json={
+        edu_check = client.post("/api/v1/device-protection/verify-url", headers=dev_headers, json={
             "url": "https://en.wikipedia.org/wiki/Photosynthesis",
             "user_id": self.student_id,
             "client_type": "browser_extension"
@@ -209,7 +222,7 @@ class TestMultilingualAndMultimodalSafetyEcosystem(unittest.TestCase):
         self.assertEqual(edu_check.json()["action"], "ALLOW")
 
         # B. Prohibited domain -> BLOCK & Real SafetyIncident logged
-        prohibited_check = client.post("/api/v1/device-protection/verify-url", json={
+        prohibited_check = client.post("/api/v1/device-protection/verify-url", headers=dev_headers, json={
             "url": "https://www.stake.com/casino-games",
             "user_id": self.student_id,
             "client_type": "browser_extension"
@@ -220,7 +233,7 @@ class TestMultilingualAndMultimodalSafetyEcosystem(unittest.TestCase):
         self.assertEqual(prohibited_check.json()["category"], "GAMBLING")
 
         # C. Search Engine -> SafeSearch rewrite
-        search_check = client.post("/api/v1/device-protection/verify-url", json={
+        search_check = client.post("/api/v1/device-protection/verify-url", headers=dev_headers, json={
             "url": "https://www.google.com/search?q=biology+cells",
             "user_id": self.student_id,
             "client_type": "browser_extension"
@@ -247,7 +260,7 @@ class TestMultilingualAndMultimodalSafetyEcosystem(unittest.TestCase):
         self.assertGreaterEqual(summary_res.json()["safety_incident_count"], 1)
 
     def test_05_multimodal_visual_socratic_solver(self):
-        """Tests visual diagram reasoning for geometry and physics diagrams without answer leakage."""
+        """Simulated visual solver must remain fail-closed (503) while VISUAL_SOLVER_ENABLED is false (C9)."""
         solver_res = client.post(
             "/api/v1/tutor/solve-visual",
             headers=self.student_headers,
@@ -257,13 +270,7 @@ class TestMultilingualAndMultimodalSafetyEcosystem(unittest.TestCase):
                 "grade_level": 10
             }
         )
-        self.assertEqual(solver_res.status_code, 200)
-        out = solver_res.json()
-        self.assertEqual(out["status"], "success")
-        self.assertIn("Pythagoras", out["identified_topic"])
-        self.assertTrue(len(out["hints"]) >= 2)
-        # Anti-cheating verification: Ensure raw answer '10 cm' is NOT leaked directly in the first inquiry
-        self.assertNotIn("10 cm is the answer", out["first_question"].lower())
+        self.assertEqual(solver_res.status_code, 503)
 
     def test_06_automated_curriculum_sync_engine(self):
         """Tests official NCERT/CBSE curriculum and question-bank sync."""

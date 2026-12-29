@@ -10,7 +10,7 @@ Part of Discovery Intelligence v2:
 import html
 import re
 import json
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET
 from typing import Dict, Any, List, Optional
 import requests
 

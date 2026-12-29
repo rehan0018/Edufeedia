@@ -411,13 +411,23 @@ class TestE2EProductionLifecycle(unittest.TestCase):
         self.assertIn("class_average_accuracy", class_analytics)
         self.assertGreaterEqual(class_analytics["total_students"], 1)
 
-        # 18. Submit Staged Educational URL for Ingestion
-        ingest_res = client.post("/api/v1/content/ingestion/submit", headers=teacher_headers, json={
-            "url": "https://www.youtube.com/watch?v=kKKM8Y-u7ds",
+        # 18. Submit Staged Educational URL for Ingestion (hermetic DNS + extractor mocks)
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        fake_yt = {
+            "success": True,
             "title": "Laws of Motion & Force Demonstration",
-            "description": "Educational physics demonstration on Newton's laws.",
-            "board": "CBSE"
-        })
+            "transcript": "Newton's first, second, and third laws explain force, inertia, mass, and acceleration for Class 10 CBSE Physics students."
+        }
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns), \
+             patch("app.ingestion.state_machine.YouTubeExtractor.extract_video_metadata", return_value=fake_yt):
+            ingest_res = client.post("/api/v1/content/ingestion/submit", headers=teacher_headers, json={
+                "url": "https://www.youtube.com/watch?v=kKKM8Y-u7ds",
+                "title": "Laws of Motion & Force Demonstration",
+                "description": "Educational physics demonstration on Newton's laws.",
+                "board": "CBSE"
+            })
         self.assertEqual(ingest_res.status_code, 201)
         staged_id = ingest_res.json()["content_item_id"]
 

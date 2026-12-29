@@ -1,33 +1,81 @@
+import asyncio
+import hmac
 import os
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-
-from sqlalchemy import text
-from app.database import engine, Base
-from app.config import settings
-from app.core.redis_client import redis_client
-from app.core.logging_config import logger
-from app.routers import auth, student, content, quiz, parent, teacher, flashcard, recommendations, tutor, admin, ingestion, privacy, challenges, kids, moderation, device_protection, vision_solver, curriculum, discovery
-
+import re
+import time
+import uuid
 from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+
+from app.config import settings
+from app.core.circuit_breaker import get_all_circuit_breaker_states
+from app.core.logging_config import configure_logging, logger, request_id_var
+from app.core.metrics import metrics_registry
+from app.core.redis_client import redis_client
+from app.core.security import _decode_jwt, is_token_revoked, normalize_email
+from app.core.telemetry import init_telemetry
+from app.database import Base, engine
+from app.routers import (
+    admin,
+    auth,
+    challenges,
+    content,
+    curriculum,
+    device_protection,
+    discovery,
+    flashcard,
+    ingestion,
+    kids,
+    moderation,
+    parent,
+    privacy,
+    quiz,
+    recommendations,
+    student,
+    teacher,
+    tutor,
+    vision_solver,
+)
+
+configure_logging()
+
+_SAFE_REQ_ID_RE = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
+_LONG_TIMEOUT_PREFIXES = (
+    "/api/v1/tutor/",
+    "/api/v1/content/ingestion/",
+    "/api/v1/curriculum/sync",
+    "/api/v1/discovery/search",
+    "/api/v1/students/discovery/search",
+)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Conditional table automigration on boot (development & test only)
-    if settings.ENVIRONMENT != "production":
+    if settings.ENVIRONMENT in ("development", "test"):
         try:
-            import app.models.models
+            import app.models.models  # noqa: F401
             Base.metadata.create_all(bind=engine)
         except Exception as e:
             logger.error(f"[SCHEMA INITIALIZATION WARNING]: {e}", exc_info=True)
+    init_telemetry(app, service_name="edufeedia-api")
     yield
+
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     description="A safe, personalized learning platform for students under 18.",
     version="1.0.0",
-    lifespan=lifespan
+    docs_url="/docs" if settings.DOCS_ENABLED else None,
+    redoc_url="/redoc" if settings.DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if settings.DOCS_ENABLED else None,
+    lifespan=lifespan,
 )
 
 # Configure CORS with strict explicit origins, methods, and headers
@@ -38,6 +86,44 @@ app.add_middleware(
     allow_methods=settings.CORS_ALLOW_METHODS,
     allow_headers=settings.CORS_ALLOW_HEADERS,
 )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    req_id = request_id_var.get("-")
+    logger.error(f"[UNHANDLED ERROR] path={request.url.path} req={req_id}: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "An internal server error occurred.",
+            "error": {
+                "code": "INTERNAL_SERVER_ERROR",
+                "message": "An internal server error occurred.",
+                "request_id": req_id,
+            },
+        },
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    req_id = request_id_var.get("-")
+    safe_errors = [
+        {"loc": err.get("loc"), "msg": err.get("msg"), "type": err.get("type")}
+        for err in exc.errors()
+    ]
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": safe_errors,
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "Request validation failed.",
+                "request_id": req_id,
+            },
+        },
+    )
+
 
 # Include core routers under v1 API prefix
 app.include_router(auth.router, prefix="/api/v1")
@@ -61,71 +147,124 @@ app.include_router(challenges.router, prefix="/api/v1")
 app.include_router(discovery.router, prefix="/api/v1")
 app.include_router(discovery.student_router, prefix="/api/v1")
 
-
-import uuid
-import time
-from fastapi import Request, Response
-from fastapi.responses import JSONResponse
-
-# Request tracking telemetry counters
+# Request tracking telemetry start time
 METRICS_START_TIME = time.time()
-_METRICS_COUNTER = {
-    "total_requests": 0,
-    "successful_requests": 0,
-    "error_requests_4xx": 0,
-    "error_requests_5xx": 0,
-}
 
-# Request-ID Correlation Middleware & Telemetry
+
+def _resolve_route_template(request: Request) -> str:
+    route = request.scope.get("route")
+    path_tpl = getattr(route, "path", None)
+    if path_tpl:
+        return str(path_tpl)
+    return "unmatched"
+
+
+def _is_metrics_authorized(request: Request) -> bool:
+    metrics_token = os.getenv("METRICS_TOKEN")
+    req_token = request.headers.get("X-Metrics-Token") or ""
+    if metrics_token and req_token and hmac.compare_digest(req_token, metrics_token):
+        return True
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header.split(" ", 1)[1]
+        try:
+            if not is_token_revoked(token):
+                payload = _decode_jwt(token)
+                if payload.get("scope", "access") == "access":
+                    email = normalize_email(payload.get("sub", ""))
+                    from app.database import SessionLocal
+                    from app.models.models import User
+                    with SessionLocal() as db_session:
+                        user = db_session.query(User).filter(User.email == email).first()
+                        if (
+                            user
+                            and user.account_status == "ACTIVE"
+                            and int(payload.get("token_version", 0)) >= (user.token_version or 1)
+                            and user.role in ("admin", "super_admin", "school_admin")
+                        ):
+                            return True
+        except Exception:
+            return False
+    return False
+
+
 @app.middleware("http")
-async def correlation_id_middleware(request: Request, call_next):
-    _METRICS_COUNTER["total_requests"] += 1
-    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+async def correlation_timeout_and_security_headers_middleware(request: Request, call_next):
+    raw_req_id = (request.headers.get("X-Request-ID") or "").strip()
+    request_id = raw_req_id if _SAFE_REQ_ID_RE.match(raw_req_id) else str(uuid.uuid4())
+    ctx_token = request_id_var.set(request_id)
     start_time = time.time()
+    path = request.url.path
+    deadline = (
+        settings.AI_REQUEST_TIMEOUT_SECONDS
+        if path.startswith(_LONG_TIMEOUT_PREFIXES)
+        else settings.REQUEST_TIMEOUT_SECONDS
+    )
+    status_code = 500
     try:
-        response: Response = await call_next(request)
-        if 200 <= response.status_code < 400:
-            _METRICS_COUNTER["successful_requests"] += 1
-        elif 400 <= response.status_code < 500:
-            _METRICS_COUNTER["error_requests_4xx"] += 1
-        else:
-            _METRICS_COUNTER["error_requests_5xx"] += 1
+        try:
+            response: Response = await asyncio.wait_for(call_next(request), timeout=deadline)
+            status_code = response.status_code
+        except asyncio.TimeoutError:
+            status_code = 504
+            logger.error("[REQUEST TIMEOUT] method=%s path=%s deadline=%.1fs req=%s", request.method, path, deadline, request_id)
+            response = JSONResponse(
+                status_code=504,
+                content={
+                    "detail": "The request exceeded its time budget. Please try again.",
+                    "error": {
+                        "code": "REQUEST_TIMEOUT",
+                        "message": "The request exceeded its time budget.",
+                        "request_id": request_id,
+                    },
+                },
+            )
     except Exception:
-        _METRICS_COUNTER["error_requests_5xx"] += 1
+        status_code = 500
+        duration_ms = round((time.time() - start_time) * 1000, 2)
+        metrics_registry.record_request(request.method, _resolve_route_template(request), status_code, duration_ms)
         raise
+    finally:
+        request_id_var.reset(ctx_token)
 
     duration_ms = round((time.time() - start_time) * 1000, 2)
+    metrics_registry.record_request(request.method, _resolve_route_template(request), status_code, duration_ms)
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Response-Time-MS"] = str(duration_ms)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if settings.ENVIRONMENT == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
-
 
 
 @app.get("/", tags=["system"])
 def root():
-    """Root landing endpoint providing system information and documentation links."""
     return {
         "service": settings.PROJECT_NAME,
         "version": "1.0.0",
         "status": "online",
-        "message": "Welcome to the Edufeedia API! Explore interactive documentation at /docs.",
-        "documentation": "/docs",
-        "redoc": "/redoc",
+        "message": "Welcome to the Edufeedia API.",
+        "documentation": "/docs" if settings.DOCS_ENABLED else None,
         "health": "/health",
         "ready": "/ready",
-        "api_v1": "/api/v1"
+        "api_v1": "/api/v1",
     }
+
 
 @app.get("/live", tags=["system"])
 def process_liveness():
     """Basic process liveness check for orchestrators."""
     return {"status": "alive", "live": True}
 
+
 @app.get("/health", tags=["system"])
 @app.get("/api/health", tags=["system"])
 @app.get("/api/v1/health", tags=["system"])
 def health_check():
-    """Health probe verifying process liveness, database, and Redis connectivity (R10)."""
+    """Health probe verifying database and Redis connectivity without leaking internals."""
     db_status = "unknown"
     redis_status = "unknown"
     errors = []
@@ -136,19 +275,18 @@ def health_check():
         db_status = "connected"
     except Exception as e:
         db_status = "disconnected"
-        errors.append(f"Database error: {e}")
+        logger.error(f"[HEALTH CHECK] Database connection failed: {e}", exc_info=True)
+        errors.append("Database service unavailable")
 
     try:
         redis_client.setex("health_probe", 10, "1")
-        if redis_client.get("health_probe") == "1":
-            redis_status = "connected"
-        else:
-            redis_status = "degraded"
+        redis_status = "connected" if redis_client.get("health_probe") == "1" else "degraded"
     except Exception as e:
         redis_status = "disconnected"
-        errors.append(f"Redis error: {e}")
+        logger.error(f"[HEALTH CHECK] Redis connection failed: {e}", exc_info=True)
+        errors.append("Redis cache unavailable")
 
-    is_healthy = (db_status == "connected") and (redis_status in ["connected", "degraded"])
+    is_healthy = (db_status == "connected") and (redis_status in ("connected", "degraded"))
     return JSONResponse(
         status_code=200 if is_healthy else 503,
         content={
@@ -158,58 +296,73 @@ def health_check():
             "redis": redis_status,
             "service": settings.PROJECT_NAME,
             "environment": settings.ENVIRONMENT,
-            "errors": errors if errors else None
-        }
+            "errors": errors if errors else None,
+        },
     )
+
 
 @app.get("/ready", tags=["system"])
 @app.get("/api/ready", tags=["system"])
 @app.get("/api/v1/ready", tags=["system"])
 def readiness_check():
-    """Readiness probe verifying database and cache cluster connectivity."""
+    """Readiness probe verifying database, pgvector (in prod), and Redis connectivity."""
     db_status = "unknown"
     redis_status = "unknown"
+    pgvector_status = "skipped"
     errors = []
 
-    # 1. Database Check
     try:
-        from sqlalchemy import text
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        db_status = "connected"
+            db_status = "connected"
+            if settings.ENVIRONMENT == "production" and "postgresql" in settings.DATABASE_URL:
+                res = conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")).first()
+                pgvector_status = "enabled" if res else "missing"
+                if not res:
+                    errors.append("pgvector extension missing")
     except Exception as e:
         db_status = "disconnected"
-        errors.append(f"Database error: {e}")
+        logger.error(f"[READINESS CHECK] Database connection failed: {e}", exc_info=True)
+        errors.append("Database service unavailable")
 
-    # 2. Redis Check
     try:
         redis_client.setex("readiness_heartbeat", 10, "1")
-        if redis_client.get("readiness_heartbeat") == "1":
-            redis_status = "connected"
-        else:
-            redis_status = "degraded"
+        redis_status = "connected" if redis_client.get("readiness_heartbeat") == "1" else "degraded"
     except Exception as e:
         redis_status = "disconnected"
-        errors.append(f"Redis error: {e}")
+        logger.error(f"[READINESS CHECK] Redis connection failed: {e}", exc_info=True)
+        errors.append("Redis cache unavailable")
 
-    is_ready = (db_status == "connected") and (redis_status in ["connected", "degraded"])
-    status_code = 200 if is_ready else 503
-
+    is_ready = (
+        db_status == "connected"
+        and redis_status in ("connected", "degraded")
+        and pgvector_status != "missing"
+    )
     return JSONResponse(
-        status_code=status_code,
+        status_code=200 if is_ready else 503,
         content={
             "status": "ready" if is_ready else "unhealthy",
             "ready": is_ready,
             "database": db_status,
             "redis": redis_status,
+            "pgvector": pgvector_status,
             "service": settings.PROJECT_NAME,
-            "errors": errors if errors else None
-        }
+            "errors": errors if errors else None,
+        },
     )
 
+
 @app.get("/metrics", tags=["system"])
-def get_system_metrics():
-    """Operational telemetry & metrics endpoint for CloudWatch / Prometheus."""
+def get_system_metrics(request: Request):
+    """Operational telemetry endpoint with p50/p95/p99 latency percentiles. Requires X-Metrics-Token or admin Bearer token."""
+    authenticated = _is_metrics_authorized(request)
+
+    if not authenticated and settings.ENVIRONMENT in ("production", "staging"):
+        return JSONResponse(
+            status_code=401,
+            content={"error": {"code": "UNAUTHORIZED", "message": "Authentication required to access system metrics."}},
+        )
+
     uptime_seconds = int(time.time() - METRICS_START_TIME)
 
     db_ok = False
@@ -227,20 +380,52 @@ def get_system_metrics():
     except Exception:
         redis_ok = False
 
+    # Compute subsystem flags dynamically from live configuration & modules
+    try:
+        from app.safety.engine import SafetyEngine
+        safety_loaded = callable(getattr(SafetyEngine, "audit_content", None))
+    except Exception:
+        safety_loaded = False
+    try:
+        from app.core.tenant_scope import TenantScope
+        tenant_loaded = callable(getattr(TenantScope, "apply", None))
+    except Exception:
+        tenant_loaded = False
+
+    snap = metrics_registry.snapshot()
     return {
         "service": settings.PROJECT_NAME,
         "environment": settings.ENVIRONMENT,
         "uptime_seconds": uptime_seconds,
-        "telemetry": _METRICS_COUNTER,
+        "telemetry": snap["telemetry"],
+        "latency_ms": snap["latency_ms"],
+        "cache": snap["cache"],
+        "top_routes_by_p95": snap["top_routes_by_p95"],
+        "circuit_breakers": get_all_circuit_breaker_states(),
         "subsystem_health": {
             "database_connected": db_ok,
             "redis_connected": redis_ok,
-            "fail_closed_ai_enabled": True,
-            "tenant_isolation_enforced": True
-        }
+            "safety_engine_loaded": safety_loaded,
+            "tenant_scope_loaded": tenant_loaded,
+            "google_oauth_enabled": settings.GOOGLE_OAUTH_ENABLED,
+            "visual_solver_enabled": settings.VISUAL_SOLVER_ENABLED,
+        },
     }
 
-# Mount static frontend directories for hosting the web client dashboard if populated
+
+@app.get("/metrics/prometheus", tags=["system"])
+def get_prometheus_metrics(request: Request):
+    """Prometheus text exposition endpoint for scraping p95/p99 histograms and SLO alerting."""
+    if not _is_metrics_authorized(request) and settings.ENVIRONMENT in ("production", "staging"):
+        return JSONResponse(
+            status_code=401,
+            content={"error": {"code": "UNAUTHORIZED", "message": "Authentication required to access system metrics."}},
+        )
+    text_body = metrics_registry.render_prometheus(circuit_breakers=get_all_circuit_breaker_states())
+    return PlainTextResponse(content=text_body, media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+# Mount static frontend directories only if explicitly present
 static_path = os.path.join(os.path.dirname(__file__), "static")
 if os.path.exists(static_path) and os.listdir(static_path):
     app.mount("/static", StaticFiles(directory=static_path), name="static")

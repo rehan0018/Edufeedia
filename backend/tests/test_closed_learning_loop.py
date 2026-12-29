@@ -105,17 +105,21 @@ class TestClosedLearningLoop(unittest.TestCase):
     # 3. Ingestion State Machine
     # -------------------------------------------------------------
     def test_ingestion_state_machine_happy_path(self):
-        res = IngestionStateMachine.run_pipeline(
-            db=self.db,
-            url="https://khanacademy.org/science/physics/forces-newtons-laws",
-            title="Forces & Newton's Laws Comprehensive Guide",
-            description="Deep exploration of Newton's 1st, 2nd, and 3rd laws for CBSE Class 10 Physics.",
-            raw_text="Newton's laws of motion are three basic laws of classical mechanics describing the relationship between the motion of an object and the forces acting on it.",
-            board="CBSE",
-            grade_level=10
-        )
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns):
+            res = IngestionStateMachine.run_pipeline(
+                db=self.db,
+                url="https://khanacademy.org/science/physics/forces-newtons-laws",
+                title="Forces & Newton's Laws Comprehensive Guide",
+                description="Deep exploration of Newton's 1st, 2nd, and 3rd laws for CBSE Class 10 Physics.",
+                raw_text="Newton's laws of motion are three basic laws of classical mechanics describing the relationship between the motion of an object and the forces acting on it.",
+                board="CBSE",
+                grade_level=10
+            )
         self.assertTrue(res["success"])
-        self.assertIn(res["status"], [IngestionStage.PUBLISHED, IngestionStage.PENDING_REVIEW])
+        self.assertEqual(res["status"], IngestionStage.PENDING_REVIEW)
         
         # Verify IngestedSource in database
         src = self.db.query(IngestedSource).filter(IngestedSource.id == res["source_id"]).first()

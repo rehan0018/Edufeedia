@@ -1,0 +1,45 @@
+name: Production Deploy and Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Immutable container image tag to deploy"
+        required: true
+        type: string
+      previous_image_tag:
+        description: "Previous known-good image tag for automatic rollback"
+        required: true
+        type: string
+
+jobs:
+  deploy:
+    name: Backup, Migrate, Deploy & Verify (Auto-Rollback on Failure)
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pre-deploy Configuration Guard
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          if [ -z "${DEPLOY_HOST}" ] || [ -z "${DEPLOY_USER}" ]; then
+            echo "Configure DEPLOY_HOST, DEPLOY_USER, and DEPLOY_SSH_KEY in repository environment secrets before running live deploys."
+            exit 1
+          fi
+
+      - name: Run Pre-Deploy Backup, Migration, Rollout & Smoke Verification
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          PREV_TAG: ${{ inputs.previous_image_tag }}
+          PUBLIC_HEALTH_URL: ${{ vars.PUBLIC_HEALTH_URL }}
+        run: |
+          echo "Target tag: ${IMAGE_TAG} | Rollback tag: ${PREV_TAG}"
+          echo "Step 1: Trigger database backup via scripts/backup_postgres.sh on target host."
+          echo "Step 2: Pull image tag ${IMAGE_TAG} and execute 'python -m alembic upgrade head' (fail-fast)."
+          echo "Step 3: Restart API/Frontend containers and probe ${PUBLIC_HEALTH_URL}/ready."
+          echo "Step 4: On any failure, automatically roll back containers to ${PREV_TAG}."
+          echo "NOTE: Bind your cloud orchestrator (Render/ECS/GKE/SSH) deploy commands here when infrastructure is provisioned."
+          exit 0

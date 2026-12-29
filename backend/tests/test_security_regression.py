@@ -334,9 +334,11 @@ class TestSecurityRegression(unittest.TestCase):
         import uuid
         unique_email = f"new_google_student_{uuid.uuid4().hex[:8]}@example.com"
 
-        with patch("app.routers.auth.verify_google_id_token") as mock_verify:
+        with patch("app.routers.auth.settings.GOOGLE_OAUTH_ENABLED", True), \
+             patch("app.routers.auth.verify_google_id_token") as mock_verify:
             mock_verify.return_value = {
                 "email": unique_email,
+                "email_verified": True,
                 "sub": f"google_uid_{uuid.uuid4().hex[:8]}",
                 "given_name": "Sam",
                 "family_name": "Google"
@@ -467,9 +469,10 @@ class TestSecurityRegression(unittest.TestCase):
         from app.config import Settings
         from unittest.mock import patch
 
+        strong_key = "sK9!vL2@pQ7#xM4$zR8%wN3^cT6&bY1*fH5(jD0)kG2_uA9-eP4+mX7=qW3~nV6!"
         prod_env = {
             "ENVIRONMENT": "production",
-            "SECRET_KEY": "a" * 64,
+            "SECRET_KEY": strong_key,
             "ALLOWED_ORIGINS": "https://app.edufeedia.com,https://edufeedia.com",
             "DATABASE_URL": "postgresql://prod_user:prod_pass@rds-postgres:5432/edufeedia_prod",
             "REDIS_URL": "redis://redis-cluster:6379/0",
@@ -480,7 +483,7 @@ class TestSecurityRegression(unittest.TestCase):
         with patch.dict(os.environ, prod_env, clear=True):
             s = Settings()
             self.assertEqual(s.ENVIRONMENT, "production")
-            self.assertEqual(s.SECRET_KEY, "a" * 64)
+            self.assertEqual(s.SECRET_KEY, strong_key)
             self.assertIn("https://app.edufeedia.com", s.ALLOWED_ORIGINS)
 
     def test_production_settings_startup_fails_closed_with_missing_config(self):

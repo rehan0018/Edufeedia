@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   Sparkles, Star, Award, Flame, Moon, Compass, Lock,
   Play, BookOpen, CheckCircle2, Search, ArrowRight, HelpCircle,
-  RotateCcw, Info, Heart, Volume2, ShieldCheck, ChevronRight
+  RotateCcw, Info, Heart, Volume2, ShieldCheck, ChevronRight, X
 } from 'lucide-react';
 import {
   fetchKidsAdventure,

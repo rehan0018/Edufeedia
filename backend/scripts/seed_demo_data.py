@@ -31,6 +31,20 @@ from app.core.excel_exporter import sync_database_to_excel
 from app.core.security import get_password_hash
 
 def seed_demo_data():
+    from app.config import settings
+    if settings.ENVIRONMENT not in ("development", "test"):
+        raise RuntimeError(
+            "CRITICAL SECURITY GUARD: seed_demo_data may only run when ENVIRONMENT is 'development' or 'test'."
+        )
+    allow_drop = (
+        os.getenv("EDUFEEDIA_ALLOW_SEED_DROP", "").lower() in ("1", "true", "yes")
+        or "--confirm-wipe" in sys.argv
+    )
+    if not allow_drop:
+        raise RuntimeError(
+            "Refusing to wipe database via drop_all without --confirm-wipe or EDUFEEDIA_ALLOW_SEED_DROP=1."
+        )
+
     print("Seeding Edufeedia database with full test suite fixtures...")
     try:
         Base.metadata.drop_all(bind=engine)

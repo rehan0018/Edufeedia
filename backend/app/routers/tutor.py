@@ -235,7 +235,9 @@ def report_tutor_response(
         )
     except Exception as e:
         db.rollback()
+        import logging
+        logging.getLogger(__name__).error(f"[TUTOR REPORT] Error processing report: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Could not submit tutor report: {str(e)}"
+            detail="Could not submit tutor report due to an internal server error."
         )

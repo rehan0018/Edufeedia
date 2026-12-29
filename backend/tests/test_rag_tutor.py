@@ -21,6 +21,32 @@ class TestRAGTutor(unittest.TestCase):
         except ImportError:
             from seed import seed_database
             seed_database()
+        # Explicitly seed curriculum chunks for RAG tutor tests (runtime auto-seeding removed per C18)
+        from app.models.models import CurriculumChunk
+        from app.embeddings.embedder import embed_content
+        from tests.fixtures.curriculum_corpus import CURRICULUM_DOCUMENT_CORPUS
+        db = SessionLocal()
+        try:
+            if db.query(CurriculumChunk).count() < len(CURRICULUM_DOCUMENT_CORPUS):
+                existing_docs = {r[0] for r in db.query(CurriculumChunk.source_doc).all()}
+                for row in CURRICULUM_DOCUMENT_CORPUS:
+                    if row.get("doc_id") in existing_docs:
+                        continue
+                    db.add(CurriculumChunk(
+                        source_id=None,
+                        source_doc=row.get("doc_id"),
+                        source_url=row.get("source_url"),
+                        subject=row["subject"],
+                        topic=row["topic"],
+                        grade_level=row.get("grade", 10),
+                        chapter=row.get("chapter"),
+                        section=row.get("section"),
+                        chunk_text=row["text"],
+                        embedding=embed_content(row["text"], row["topic"], row["subject"]),
+                    ))
+                db.commit()
+        finally:
+            db.close()
         # Authenticate as student
         res = client.post("/api/v1/auth/login", json={
             "email": "rahul@apexschool.edu",

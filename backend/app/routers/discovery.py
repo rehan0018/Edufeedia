@@ -6,14 +6,26 @@ and mastery index updates for Edufeedia's Learning Navigator.
 
 import time
 import datetime
+import logging
 from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, Query, HTTPException, Request, status
 from sqlalchemy.orm import Session
 import jwt
 
+logger = logging.getLogger("edufeedia.discovery")
+
 from app.database import get_db
 from app.config import settings
-from app.core.security import is_token_revoked, get_current_user
+from app.core.rate_limit import make_rate_limit
+from app.core.redis_client import redis_client
+from app.core.security import (
+    RoleChecker,
+    _decode_jwt,
+    _verify_token_version_and_pwd_timestamp,
+    get_current_user,
+    is_token_revoked,
+    normalize_email,
+)
 from app.models.models import User, DiscoveryQueryLog, StudentMasteryHistory
 from app.schemas.schemas import (
     DiscoverySearchResponse, QuizSubmitRequest, QuizSubmitResponse,
@@ -37,8 +49,9 @@ def get_current_user_optional(
     db: Session = Depends(get_db)
 ) -> Optional[User]:
     """
-    Extracts authenticated user if Bearer token is provided and valid.
-    Returns None for guest/unauthenticated users without throwing 401.
+    Extracts authenticated user if a valid access-scoped Bearer token is provided.
+    Enforces issuer, audience, scope, revocation, and token_version checks.
+    Returns None for guests or invalid/scoped tokens without throwing 401.
     """
     auth_header = request.headers.get("Authorization")
     if not auth_header or not auth_header.startswith("Bearer "):
@@ -47,19 +60,23 @@ def get_current_user_optional(
     try:
         if is_token_revoked(token):
             return None
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        email: str = payload.get("sub")
+        payload = _decode_jwt(token)
+        # Strictly reject kids, device, refresh, or parent_verified tokens
+        if payload.get("scope", "access") != "access" or payload.get("mode") == "kids" or payload.get("role") in ("kids", "device"):
+            return None
+        email: str = normalize_email(payload.get("sub") or "")
         if not email:
             return None
         user = db.query(User).filter(User.email == email).first()
         if user and user.account_status == "ACTIVE":
+            _verify_token_version_and_pwd_timestamp(user, payload)
             return user
         return None
-    except (jwt.PyJWTError, Exception):
+    except (jwt.PyJWTError, HTTPException, Exception):
         return None
 
 
-@router.get("/search", response_model=DiscoverySearchResponse)
+@router.get("/search", response_model=DiscoverySearchResponse, dependencies=[Depends(make_rate_limit("discovery_search", 30, 60))])
 def search_educational_resources(
     q: str = Query(..., min_length=2, max_length=250, description="Natural language educational query"),
     grade: Optional[int] = Query(None, ge=1, le=12, description="Target student grade level (1-12)"),
@@ -117,7 +134,7 @@ def search_educational_resources(
     return response
 
 
-@student_router.get("/search", response_model=DiscoverySearchResponse)
+@student_router.get("/search", response_model=DiscoverySearchResponse, dependencies=[Depends(make_rate_limit("student_discovery_search", 40, 60))])
 def student_personalized_search(
     q: str = Query(..., min_length=2, max_length=250, description="Natural language educational query"),
     grade: Optional[int] = Query(None, ge=1, le=12, description="Target student grade level (1-12)"),
@@ -174,12 +191,12 @@ def student_personalized_search(
     return response
 
 
-@router.post("/quiz-submit", response_model=QuizSubmitResponse)
-@student_router.post("/quiz-submit", response_model=QuizSubmitResponse)
+@router.post("/quiz-submit", response_model=QuizSubmitResponse, dependencies=[Depends(make_rate_limit("discovery_quiz", 30, 60))])
+@student_router.post("/quiz-submit", response_model=QuizSubmitResponse, dependencies=[Depends(make_rate_limit("discovery_quiz", 30, 60))])
 def submit_concept_check(
     body: QuizSubmitRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(RoleChecker(["student"]))
 ):
     """
     Submits student responses for a diagnostic concept check.
@@ -194,15 +211,16 @@ def submit_concept_check(
             request=body
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        logger.warning(f"[DISCOVERY QUIZ] Validation failed: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid quiz submission parameters.")
 
 
-@router.post("/resource-engagement")
-@student_router.post("/resource-engagement")
+@router.post("/resource-engagement", dependencies=[Depends(make_rate_limit("discovery_engage", 60, 60))])
+@student_router.post("/resource-engagement", dependencies=[Depends(make_rate_limit("discovery_engage", 60, 60))])
 def log_resource_engagement(
     body: ResourceEngagementRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(RoleChecker(["student"]))
 ):
     """
     Records verified student dwell time and completed learning sessions on discovered resources.
@@ -217,15 +235,16 @@ def log_resource_engagement(
             request=body
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        logger.warning(f"[DISCOVERY ENGAGEMENT] Validation failed: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid resource engagement parameters.")
 
 
-@router.post("/session/start", response_model=SessionStartResponse)
-@student_router.post("/session/start", response_model=SessionStartResponse)
+@router.post("/session/start", response_model=SessionStartResponse, dependencies=[Depends(make_rate_limit("discovery_session", 60, 60))])
+@student_router.post("/session/start", response_model=SessionStartResponse, dependencies=[Depends(make_rate_limit("discovery_session", 60, 60))])
 def start_learning_session(
     body: SessionStartRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(RoleChecker(["student"]))
 ):
     """
     Initializes a server-authoritative learning session for a specific resource.
@@ -238,15 +257,16 @@ def start_learning_session(
             request=body
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        logger.warning(f"[DISCOVERY SESSION START] Validation failed: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid session start parameters.")
 
 
-@router.post("/session/heartbeat", response_model=SessionHeartbeatResponse)
-@student_router.post("/session/heartbeat", response_model=SessionHeartbeatResponse)
+@router.post("/session/heartbeat", response_model=SessionHeartbeatResponse, dependencies=[Depends(make_rate_limit("discovery_hb", 120, 60))])
+@student_router.post("/session/heartbeat", response_model=SessionHeartbeatResponse, dependencies=[Depends(make_rate_limit("discovery_hb", 120, 60))])
 def session_heartbeat(
     body: SessionHeartbeatRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(RoleChecker(["student"]))
 ):
     """
     Pushes an incremental session heartbeat. Clamps dwell time to physical elapsed server clock
@@ -260,15 +280,16 @@ def session_heartbeat(
             request=body
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        logger.warning(f"[DISCOVERY HEARTBEAT] Validation failed: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid session heartbeat parameters.")
 
 
-@router.post("/session/end", response_model=SessionEndResponse)
-@student_router.post("/session/end", response_model=SessionEndResponse)
+@router.post("/session/end", response_model=SessionEndResponse, dependencies=[Depends(make_rate_limit("discovery_session", 60, 60))])
+@student_router.post("/session/end", response_model=SessionEndResponse, dependencies=[Depends(make_rate_limit("discovery_session", 60, 60))])
 def end_learning_session(
     body: SessionEndRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(RoleChecker(["student"]))
 ):
     """
     Concludes an active learning session, tallies total verified dwell time,
@@ -282,15 +303,16 @@ def end_learning_session(
             request=body
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        logger.warning(f"[DISCOVERY SESSION END] Validation failed: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid session end parameters.")
 
 
-@router.post("/pre-post-assessment", response_model=EmpiricalLearningGainOut)
-@student_router.post("/pre-post-assessment", response_model=EmpiricalLearningGainOut)
+@router.post("/pre-post-assessment", response_model=EmpiricalLearningGainOut, dependencies=[Depends(make_rate_limit("discovery_assess", 30, 60))])
+@student_router.post("/pre-post-assessment", response_model=EmpiricalLearningGainOut, dependencies=[Depends(make_rate_limit("discovery_assess", 30, 60))])
 def evaluate_pre_post_assessment(
     body: PrePostAssessmentSubmitRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(RoleChecker(["student"]))
 ):
     """
     Records diagnostic pre-test or post-test assessment results around a verified resource.
@@ -305,10 +327,11 @@ def evaluate_pre_post_assessment(
             request=body
         )
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        logger.warning(f"[DISCOVERY ASSESSMENT] Validation failed: {e}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid assessment submission parameters.")
 
 
-@router.get("/transcript/{video_id}")
+@router.get("/transcript/{video_id}", dependencies=[Depends(make_rate_limit("discovery_transcript", 15, 60))])
 def inspect_youtube_transcript(
     video_id: str,
     topic: Optional[str] = Query("General", description="Curriculum topic"),
@@ -349,11 +372,15 @@ def inspect_youtube_transcript(
 @router.get("/sources")
 def list_educational_sources(db: Session = Depends(get_db)):
     """
-    Returns the Authoritative Educational Source Registry.
+    Returns the Authoritative Educational Source Registry (Redis cached, TTL 300s).
     Lists trusted institutions and vetted creators backed by database EducationalSource records.
     """
+    cache_key = "cache:discovery:sources:v1"
+    cached = redis_client.get_json(cache_key)
+    if cached is not None:
+        return cached
     sources = SourceAuthorityRegistry.list_sources(db=db)
-    return {
+    payload = {
         "total_registered_sources": len(sources),
         "sources": sources,
         "tier_definitions": {
@@ -364,6 +391,8 @@ def list_educational_sources(db: Session = Depends(get_db)):
             "TIER_E": "Unverified, Promotional, Commercial Content or High-Risk Sources (Strictly Blocked)"
         }
     }
+    redis_client.set_json(cache_key, payload, ttl_seconds=300)
+    return payload
 
 
 @router.get("/scoring-policy")
@@ -388,7 +417,7 @@ def get_scoring_policy():
 def get_student_mastery_history(
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(RoleChecker(["student"]))
 ):
     """
     Returns the mastery progression timeline for the authenticated student.

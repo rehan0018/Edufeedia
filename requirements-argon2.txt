@@ -1,0 +1,2 @@
+# Optional Argon2id password hashing (transparently upgrades bcrypt/PBKDF2 hashes on login)
+argon2-cffi>=23.1.0,<26.0.0

@@ -2,8 +2,9 @@ import React, { useState } from 'react';
 import {
   Compass, Sparkles, BookOpen, Brain, Trophy, LogOut, Flame, Zap,
   ShieldCheck, Sun, Moon, Lock, Star, Heart, ArrowLeft,
-  GraduationCap, Users, LayoutDashboard, Menu, X
+  GraduationCap, Users, LayoutDashboard, Menu, X, Layers, Building2
 } from 'lucide-react';
+import { t } from '../i18n';
 
 export default function Navbar({
   currentTab,
@@ -15,10 +16,12 @@ export default function Navbar({
   experienceMode = 'student',
   onSwitchExperience,
   activeChild,
-  onOpenParentGate
+  onOpenParentGate,
+  lang = 'en'
 }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const isStudent = user?.role === 'student';
+  const isAdmin = user?.role === 'school_admin' || user?.role === 'admin' || user?.role === 'super_admin';
   const isTeacher = user?.role === 'teacher' || user?.role === 'school_admin';
   const isParent = user?.role === 'parent';
 
@@ -322,7 +325,23 @@ export default function Navbar({
             onClick={() => setTab('mastery')}
             style={{ padding: '7px 12px', fontSize: '0.84rem' }}
           >
-            <Zap size={14} /> Mastery
+            <Zap size={14} /> {t('nav.mastery', lang)}
+          </button>
+
+          <button
+            className={`btn ${currentTab === 'flashcards' ? 'btn-primary' : 'btn-outline'}`}
+            onClick={() => setTab('flashcards')}
+            style={{ padding: '7px 12px', fontSize: '0.84rem' }}
+          >
+            <Layers size={14} /> {t('nav.flashcards', lang)}
+          </button>
+
+          <button
+            className={`btn ${currentTab === 'privacy' ? 'btn-primary' : 'btn-outline'}`}
+            onClick={() => setTab('privacy')}
+            style={{ padding: '7px 12px', fontSize: '0.84rem' }}
+          >
+            <ShieldCheck size={14} /> {t('nav.privacy', lang)}
           </button>
         </nav>
       )}
@@ -331,11 +350,65 @@ export default function Navbar({
       {experienceMode === 'teacher' && (
         <nav className="nav-desktop-tabs" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <button
-            className="btn btn-primary"
+            className={`btn ${currentTab === 'teacher' ? 'btn-primary' : 'btn-outline'}`}
             onClick={() => setTab('teacher')}
             style={{ padding: '7px 14px', fontSize: '0.84rem' }}
           >
             <BookOpen size={15} /> Class Analytics & Moderation
+          </button>
+          {isAdmin && (
+            <button
+              className={`btn ${currentTab === 'admin' ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => setTab('admin')}
+              style={{ padding: '7px 14px', fontSize: '0.84rem' }}
+            >
+              <Building2 size={15} /> {t('nav.admin', lang)}
+            </button>
+          )}
+          <button
+            className={`btn ${currentTab === 'privacy' ? 'btn-primary' : 'btn-outline'}`}
+            onClick={() => setTab('privacy')}
+            style={{ padding: '7px 14px', fontSize: '0.84rem' }}
+          >
+            <ShieldCheck size={15} /> {t('nav.privacy', lang)}
+          </button>
+        </nav>
+      )}
+
+      {experienceMode === 'parent' && (
+        <nav className="nav-desktop-tabs" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            className={`btn ${currentTab === 'parent' ? 'btn-primary' : 'btn-outline'}`}
+            onClick={() => setTab('parent')}
+            style={{ padding: '7px 14px', fontSize: '0.84rem' }}
+          >
+            <Users size={15} /> {t('nav.parent', lang)}
+          </button>
+          <button
+            className={`btn ${currentTab === 'privacy' ? 'btn-primary' : 'btn-outline'}`}
+            onClick={() => setTab('privacy')}
+            style={{ padding: '7px 14px', fontSize: '0.84rem' }}
+          >
+            <ShieldCheck size={15} /> {t('nav.privacy', lang)}
+          </button>
+        </nav>
+      )}
+
+      {experienceMode === 'admin' && isAdmin && (
+        <nav className="nav-desktop-tabs" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            className={`btn ${currentTab === 'admin' ? 'btn-primary' : 'btn-outline'}`}
+            onClick={() => setTab('admin')}
+            style={{ padding: '7px 14px', fontSize: '0.84rem' }}
+          >
+            <Building2 size={15} /> {t('nav.admin', lang)}
+          </button>
+          <button
+            className={`btn ${currentTab === 'privacy' ? 'btn-primary' : 'btn-outline'}`}
+            onClick={() => setTab('privacy')}
+            style={{ padding: '7px 14px', fontSize: '0.84rem' }}
+          >
+            <ShieldCheck size={15} /> {t('nav.privacy', lang)}
           </button>
         </nav>
       )}

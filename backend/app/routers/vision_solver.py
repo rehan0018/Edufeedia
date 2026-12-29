@@ -1,31 +1,34 @@
 """
 Multimodal Visual Socratic Solver for EduFeedia.
-Extracts mathematical formulas and geometric diagrams via visual OCR analysis,
-runs fail-closed safety evaluation, and generates step-by-step Socratic inquiries
-without leaking direct final answers.
+Disabled by default (VISUAL_SOLVER_ENABLED=false) until a real vision-capable
+LLM/OCR provider is configured. When enabled, enforces guardian consent and
+the same fail-closed safety gate as the text tutor.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
-from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field
-import datetime
+from typing import List, Optional
 
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.core.access_policy import require_ai_access
 from app.database import get_db
-from app.models.models import User, UserInteraction, ContentItem
-from app.core.security import get_current_user
+from app.models.models import User
+from app.safety.engine import SafetyEngine
 from app.safety.multilingual_safety import MultilingualSafetyEngine
-from app.safety.multimodal_safety import MultimodalSafetyPipeline
 
 router = APIRouter(prefix="/tutor", tags=["Multimodal Visual Socratic Solver"])
 
+
 class VisualProblemRequest(BaseModel):
-    image_base64: Optional[str] = None
-    image_url: Optional[str] = None
+    image_base64: Optional[str] = Field(default=None, max_length=5_000_000)
+    image_url: Optional[str] = Field(default=None, max_length=1024)
     subject: str = "Mathematics"
-    grade_level: int = 10
-    student_notes: Optional[str] = None
-    extracted_text_override: Optional[str] = None # For testing & direct OCR simulation
+    grade_level: int = Field(default=10, ge=1, le=12)
+    student_notes: Optional[str] = Field(default=None, max_length=2000)
+    extracted_text_override: Optional[str] = Field(default=None, max_length=2000)
+
 
 class SocraticVisualStepOut(BaseModel):
     status: str
@@ -37,90 +40,66 @@ class SocraticVisualStepOut(BaseModel):
     hints: List[str]
     safety_score: float
 
+
 @router.post("/solve-visual", response_model=SocraticVisualStepOut)
 def solve_visual_diagram(
     req: VisualProblemRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    current_user: User = Depends(require_ai_access),
+    db: Session = Depends(get_db),
 ):
     """
-    Multimodal visual reasoning for educational diagrams:
-    1. Extracts geometric labels and formula structures.
-    2. Runs fail-closed safety check on extracted problem text.
-    3. Synthesizes Socratic guidance without leaking the final answer.
+    Visual Socratic reasoning endpoint. Strictly gated by VISUAL_SOLVER_ENABLED
+    and require_ai_access (guardian consent + onboarding).
     """
-    # 1. OCR & Diagram Extraction
-    problem_text = req.extracted_text_override or req.student_notes or ""
-    if not problem_text:
-        problem_text = "In triangle ABC, angle B = 90 degrees, side AB = 6 cm, side BC = 8 cm. Calculate hypotenuse AC."
-
-    # 2. Multimodal Safety Audit
-    safety_check = MultilingualSafetyEngine.evaluate(problem_text)
-    if not safety_check["is_safe"]:
+    if not settings.VISUAL_SOLVER_ENABLED:
         raise HTTPException(
-            status_code=400,
-            detail=f"Safety check failed: Prohibited text detected in uploaded diagram ({', '.join(safety_check['flagged_categories'])})."
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Visual homework solver is disabled until a live vision provider is configured.",
         )
 
-    # 3. Topic & Diagram Classification
-    text_lower = problem_text.lower()
-    if "triangle" in text_lower or "angle" in text_lower or "hypotenuse" in text_lower or "pythagor" in text_lower:
-        diagram_type = "Right-Angled Triangle Geometry"
-        topic = "Pythagoras Theorem & Triangle Properties"
-        guidance = "I see your geometry diagram! Notice that triangle ABC has a 90° right angle at vertex B, with side lengths AB = 6 cm and BC = 8 cm."
-        first_q = "Which fundamental theorem relates the two perpendicular sides of a right triangle to its hypotenuse?"
-        hints = [
-            "Hint 1: Think of the square on the longest side being equal to the sum of the squares on the other two sides.",
-            "Hint 2: The formula is written as a² + b² = c².",
-            "Hint 3: What do you get when you calculate 6² + 8²?"
-        ]
-    elif "circle" in text_lower or "radius" in text_lower or "tangent" in text_lower:
-        diagram_type = "Circle Geometry & Tangents"
-        topic = "Circles & Tangent Properties"
-        guidance = "I see a circle with a tangent drawn from an external point."
-        first_q = "What is the angle between a tangent to a circle and the radius drawn to the point of contact?"
-        hints = [
-            "Hint 1: Recall the tangent-radius theorem.",
-            "Hint 2: It forms a right angle (90°)."
-        ]
-    elif "force" in text_lower or "newton" in text_lower or "friction" in text_lower or "mass" in text_lower:
-        diagram_type = "Physics Free-Body Diagram"
-        topic = "Newton's Laws & Force Vectors"
-        guidance = "I analyzed the force arrows on your block diagram."
-        first_q = "Before calculating the acceleration, can you identify which forces act horizontally versus vertically?"
-        hints = [
-            "Hint 1: Look at the applied forward force and the opposing frictional force.",
-            "Hint 2: Use Newton's second law: Net Force = mass × acceleration (F_net = ma)."
-        ]
-    else:
-        diagram_type = "Algebraic / Mathematical Diagram"
-        topic = "Linear & Quadratic Relations"
-        guidance = "I extracted the equation and graphical coordinates from your diagram."
-        first_q = "What is the first step you would take to isolate the variable or identify the roots?"
-        hints = [
-            "Hint 1: Group all like terms on one side of the equals sign.",
-            "Hint 2: Check if factorisation or standard formulas apply."
-        ]
-
-    # 4. Log interaction for student mastery telemetry
-    sample_item = db.query(ContentItem).first()
-    if sample_item:
-        interaction = UserInteraction(
-            user_id=current_user.id,
-            content_item_id=sample_item.id,
-            interaction_type="visual_socratic_inquiry",
-            dwell_time_seconds=60
+    problem_text = (req.extracted_text_override or req.student_notes or "").strip()
+    if not problem_text and not req.image_base64 and not req.image_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide an image or problem notes to analyze.",
         )
-        db.add(interaction)
-        db.commit()
+
+    if not problem_text:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="OCR/vision extraction is required when no notes are provided.",
+        )
+
+    safety_check = MultilingualSafetyEngine.evaluate(problem_text)
+    engine_check = SafetyEngine.audit_content(problem_text, target_age=min(17, max(10, req.grade_level + 5)))
+    if not safety_check["is_safe"] or not engine_check["is_safe"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Safety check failed: Prohibited content detected in submitted problem.",
+        )
+
+    from app.ai.llm_client import llm_client
+    llm_res = llm_client.generate_socratic_response(
+        question=problem_text,
+        curriculum_context=f"Visual/diagram problem ({req.subject}, Grade {req.grade_level}): {problem_text}",
+        topic=req.subject,
+        student_grade=req.grade_level,
+        subject=req.subject,
+    )
+
+    if not llm_res.get("is_safe", False):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Generated guidance did not pass safety verification.",
+        )
 
     return SocraticVisualStepOut(
         status="success",
         problem_extracted=problem_text,
-        diagram_type=diagram_type,
-        identified_topic=topic,
-        socratic_guidance=guidance,
-        first_question=first_q,
-        hints=hints,
-        safety_score=safety_check["safety_score"]
+        diagram_type=f"{req.subject} Problem",
+        identified_topic=llm_res.get("topic", req.subject),
+        socratic_guidance=llm_res.get("answer", ""),
+        first_question=llm_res.get("socratic_cue", ""),
+        hints=llm_res.get("follow_up_questions", []),
+        safety_score=float(safety_check.get("safety_score", 100.0)),
     )

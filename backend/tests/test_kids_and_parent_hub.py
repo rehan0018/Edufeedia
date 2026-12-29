@@ -25,6 +25,26 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
         cls.parent_token = p_res.json()["access_token"]
         cls.parent_headers = {"Authorization": f"Bearer {cls.parent_token}"}
 
+        # Ensure clean PIN state for repeatable test runs
+        from app.models.models import User
+        from app.core.redis_client import redis_client
+        redis_client.clear_all()
+        db = SessionLocal()
+        try:
+            pu = db.query(User).filter(User.email == "parent@gmail.com").first()
+            if pu:
+                pu.parent_pin_hash = None
+                db.commit()
+        finally:
+            db.close()
+
+        # Issue scoped kids token via enter-kids-mode
+        ek_res = client.post("/api/v1/parents/children/c-aarav-07/enter-kids-mode", headers=cls.parent_headers)
+        assert ek_res.status_code == 200, f"enter-kids-mode failed: {ek_res.text}"
+        cls.kids_token = ek_res.json()["access_token"]
+        cls.kids_headers = {"Authorization": f"Bearer {cls.kids_token}"}
+        cls.step_up_headers = dict(cls.parent_headers)
+
     def setUp(self):
         self.db = SessionLocal()
 
@@ -41,7 +61,7 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
         self.assertEqual(pin_res.status_code, 200)
         self.assertEqual(pin_res.json()["status"], "success")
 
-        # Verify correct PIN
+        # Verify correct PIN and capture short-lived step-up token
         verify_res = client.post(
             "/api/v1/parents/verify-pin",
             headers=self.parent_headers,
@@ -49,6 +69,10 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
         )
         self.assertEqual(verify_res.status_code, 200)
         self.assertTrue(verify_res.json()["verified"])
+        self.__class__.step_up_headers = {
+            **self.parent_headers,
+            "X-Parent-Verified-Token": verify_res.json()["step_up_token"]
+        }
 
         # Verify incorrect PIN fails
         verify_bad = client.post(
@@ -86,10 +110,17 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
         self.assertEqual(new_child["name"], "Rohan")
         self.assertEqual(new_child["age"], 6)
 
-        # Update child controls (Categories & Preferences)
-        ctrl_res = client.put(
+        # Update child controls requires step-up PIN verification
+        ctrl_unauth = client.put(
             f"/api/v1/parents/children/{child_id}/controls",
             headers=self.parent_headers,
+            json={"allowed_categories": ["STEM"]}
+        )
+        self.assertEqual(ctrl_unauth.status_code, 403)
+
+        ctrl_res = client.put(
+            f"/api/v1/parents/children/{child_id}/controls",
+            headers=self.step_up_headers,
             json={
                 "allowed_categories": ["STEM", "Creativity", "Life Skills"],
                 "parent_approved_only": False,
@@ -99,10 +130,10 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
         self.assertEqual(ctrl_res.status_code, 200)
         self.assertIn("Life Skills", ctrl_res.json()["controls"]["allowed_categories"])
 
-        # Update screen time and curfew
+        # Update screen time and curfew (with step-up PIN token)
         st_res = client.put(
             f"/api/v1/parents/children/{child_id}/screen-time",
-            headers=self.parent_headers,
+            headers=self.step_up_headers,
             json={
                 "daily_limit_minutes": 50,
                 "curfew_start_time": "20:30",
@@ -115,7 +146,8 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
 
     def test_03_kids_mode_adventure_and_balance_engine(self):
         child_id = "c-aarav-07"
-        adv_res = client.get(f"/api/v1/kids/{child_id}/adventure")
+        self.assertEqual(client.get(f"/api/v1/kids/{child_id}/adventure").status_code, 401)
+        adv_res = client.get(f"/api/v1/kids/{child_id}/adventure", headers=self.kids_headers)
         self.assertEqual(adv_res.status_code, 200)
         adv_data = adv_res.json()
 
@@ -131,7 +163,7 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
 
     def test_04_kids_feed_and_why_am_i_seeing_this_explainability(self):
         child_id = "c-aarav-07"
-        feed_res = client.get(f"/api/v1/kids/{child_id}/feed?limit=6")
+        feed_res = client.get(f"/api/v1/kids/{child_id}/feed?limit=6", headers=self.kids_headers)
         self.assertEqual(feed_res.status_code, 200)
         feed_data = feed_res.json()
         self.assertIn("items", feed_data)
@@ -139,7 +171,7 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
 
         # Check "Why am I seeing this?" transparent explainability
         content_id = feed_data["items"][0]["id"]
-        exp_res = client.get(f"/api/v1/kids/{child_id}/feed/explain/{content_id}")
+        exp_res = client.get(f"/api/v1/kids/{child_id}/feed/explain/{content_id}", headers=self.kids_headers)
         self.assertEqual(exp_res.status_code, 200)
         exp_data = exp_res.json()
 
@@ -152,6 +184,7 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
         # 1. Log activity with seeded content
         act_res = client.post(
             f"/api/v1/kids/{child_id}/activity",
+            headers=self.kids_headers,
             json={
                 "content_item_id": "k-content-01",
                 "activity_type": "interactive_choice",
@@ -167,6 +200,7 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
         # 2. Submit quiz response
         quiz_res = client.post(
             f"/api/v1/kids/{child_id}/quiz/submit",
+            headers=self.kids_headers,
             json={
                 "quiz_id": "k-quiz-plant-01",
                 "selected_option": "Sunlight"
@@ -179,7 +213,7 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
         self.assertGreater(qdata["stars_awarded"], 0)
 
         # 3. Check achievements
-        ach_res = client.get(f"/api/v1/kids/{child_id}/achievements")
+        ach_res = client.get(f"/api/v1/kids/{child_id}/achievements", headers=self.kids_headers)
         self.assertEqual(ach_res.status_code, 200)
         ach_data = ach_res.json()
         self.assertIn("achievements", ach_data)
@@ -199,7 +233,7 @@ class TestEdufeediaKidsAndParentHub(unittest.TestCase):
 
     def test_07_kids_safe_search(self):
         child_id = "c-aarav-07"
-        search_res = client.get(f"/api/v1/kids/{child_id}/safe-search?q=planet")
+        search_res = client.get(f"/api/v1/kids/{child_id}/safe-search?q=planet", headers=self.kids_headers)
         self.assertEqual(search_res.status_code, 200)
         sdata = search_res.json()
         self.assertIn("items", sdata)

@@ -175,18 +175,13 @@ def record_student_heartbeat(
         try:
             last_seen = float(last_seen_str)
             elapsed = max(0, int(now_ts - last_seen))
-            if elapsed >= 2:
-                # Normal heartbeat: clamp client assertion to real elapsed server clock
-                verified_seconds = min(heartbeat_data.active_seconds, min(elapsed, 120))
-                verified_seconds = max(5, verified_seconds)
-            else:
-                # Rapid test calls / sub-second pings: clamp to allowed heartbeat range [5, 120]
-                verified_seconds = min(120, max(5, heartbeat_data.active_seconds))
+            # Strictly clamp client assertion to real physical elapsed server clock
+            verified_seconds = min(heartbeat_data.active_seconds, min(elapsed, 120))
         except (ValueError, TypeError):
-            verified_seconds = min(120, max(5, heartbeat_data.active_seconds))
+            verified_seconds = 0
     else:
-        # First heartbeat in session
-        verified_seconds = min(120, max(5, heartbeat_data.active_seconds))
+        # First heartbeat in session: anchor server clock without crediting unverified time
+        verified_seconds = 0
 
     redis_client.setex(session_key, 3600, str(now_ts))
 

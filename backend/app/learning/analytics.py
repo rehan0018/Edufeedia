@@ -2,7 +2,7 @@ from sqlalchemy.orm import Session
 from typing import Dict, List, Any
 import datetime
 
-from app.models.models import QuizAttempt, Quiz, ContentItem, SpacedRepetitionSchedule, StudentProfile
+from app.models.models import QuizAttempt, Quiz, ContentItem, SpacedRepetitionSchedule, StudentProfile, TopicMastery
 from app.core.algorithms import calculate_sm2
 
 class StudentAnalyticsEngine:
@@ -12,10 +12,13 @@ class StudentAnalyticsEngine:
 
 def compute_student_topic_mastery(db: Session, student_id: str) -> Dict[str, Any]:
     """
-    Analyzes student quiz attempts, computes topic-level mastery rates,
-    identifies weak topics (<60% accuracy), and schedules remedial SM-2 revision.
+    Canonical mastery read model (unified with MasteryEngine's TopicMastery EMA scores).
+    Uses authoritative TopicMastery rows as the source of truth when available, falling back
+    to QuizAttempt aggregation for topics without a TopicMastery record yet.
     """
     attempts = db.query(QuizAttempt).filter(QuizAttempt.student_user_id == student_id).all()
+    mastery_rows = db.query(TopicMastery).filter(TopicMastery.student_user_id == student_id).all()
+    mastery_by_topic = {m.topic: m for m in mastery_rows}
 
     topic_stats: Dict[str, Dict[str, Any]] = {}
 
@@ -48,7 +51,25 @@ def compute_student_topic_mastery(db: Session, student_id: str) -> Dict[str, Any
         topic_stats[topic]["total_score"] += attempt.score
         topic_stats[topic]["total_max"] += attempt.max_score
 
-    # Calculate percentages
+    # Overlay authoritative TopicMastery EMA values (single definition shared with MasteryEngine)
+    for topic_name, tm in mastery_by_topic.items():
+        if topic_name not in topic_stats:
+            topic_stats[topic_name] = {
+                "subject": tm.subject or "General",
+                "topic": topic_name,
+                "total_attempts": tm.attempt_count or 0,
+                "total_score": 0,
+                "total_max": 0,
+                "accuracy_percentage": round(float(tm.mastery_score or 0.0), 1),
+                "is_weak": False,
+                "status": "Proficient"
+            }
+        else:
+            topic_stats[topic_name]["accuracy_percentage"] = round(float(tm.mastery_score or 0.0), 1)
+            if tm.attempt_count and tm.attempt_count > topic_stats[topic_name]["total_attempts"]:
+                topic_stats[topic_name]["total_attempts"] = tm.attempt_count
+
+    # Calculate percentages and weak/strong classification
     weak_topics = []
     strong_topics = []
     remedial_queued = []
@@ -56,9 +77,18 @@ def compute_student_topic_mastery(db: Session, student_id: str) -> Dict[str, Any
     today = datetime.date.today()
 
     for topic_name, data in topic_stats.items():
-        if data["total_max"] > 0:
+        if topic_name in mastery_by_topic:
+            acc = float(mastery_by_topic[topic_name].mastery_score or 0.0)
+            data["accuracy_percentage"] = round(acc, 1)
+            has_metric = True
+        elif data["total_max"] > 0:
             acc = (data["total_score"] / data["total_max"]) * 100.0
             data["accuracy_percentage"] = round(acc, 1)
+            has_metric = True
+        else:
+            has_metric = False
+
+        if has_metric:
 
             if acc < 60.0:
                 data["is_weak"] = True

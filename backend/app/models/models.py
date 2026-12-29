@@ -90,7 +90,7 @@ class User(Base):
     parent_pin_hash = Column(String, nullable=True) # Bcrypt hash of 4-digit parent gate PIN
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
-    school_id = Column(String, ForeignKey("schools.id", ondelete="SET NULL"), nullable=True)
+    school_id = Column(String, ForeignKey("schools.id", ondelete="SET NULL"), nullable=True, index=True)
     school = relationship("School", back_populates="users")
 
     student_profile = relationship("StudentProfile", uselist=False, back_populates="user", cascade="all, delete-orphan")
@@ -112,8 +112,8 @@ class User(Base):
 class StudentProfile(Base):
     __tablename__ = "student_profiles"
     user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    school_id = Column(String, ForeignKey("schools.id", ondelete="SET NULL"), nullable=True)
-    class_id = Column(String, ForeignKey("school_classes.id", ondelete="SET NULL"), nullable=True)
+    school_id = Column(String, ForeignKey("schools.id", ondelete="SET NULL"), nullable=True, index=True)
+    class_id = Column(String, ForeignKey("school_classes.id", ondelete="SET NULL"), nullable=True, index=True)
     grade_level = Column(Integer, nullable=True, default=10) # Explicit student grade level
     board = Column(String, default="CBSE") # 'CBSE', 'ICSE', 'State_Board', 'IB', 'IGCSE'
     date_of_birth = Column(Date, nullable=True) # Nullable for incomplete onboarding (e.g. Google sign-in)
@@ -148,32 +148,33 @@ class ContentItem(Base):
     topic = Column(String, nullable=False)
     difficulty = Column(String, default="medium") # 'easy', 'medium', 'hard'
     duration_minutes = Column(Integer, nullable=False)
-    safety_score = Column(Integer, default=100)
-    edu_score = Column(Integer, default=100)
+    safety_score = Column(Integer, nullable=True, default=None)
+    edu_score = Column(Integer, nullable=True, default=None)
     safety_labels = Column(JSON, default=dict) # e.g. {"toxicity": 0.0, "verdict": "ALLOW"}
     embedding = Column(Vector(384) if (HAS_PGVECTOR and Vector is not None) else JSON, nullable=True) # Semantic dense vector embedding
     tags = Column(JSON, default=list) # e.g. ["python", "loops", "coding"]
     view_count = Column(Integer, default=0)
     like_count = Column(Integer, default=0)
     is_approved = Column(Boolean, default=False)
-    moderation_status = Column(String, default="APPROVED")  # 'DISCOVERED', 'QUARANTINED', 'AUTOMATED_SCREENING', 'APPROVED', 'NEEDS_HUMAN_REVIEW', 'REJECTED'
+    moderation_status = Column(String, default="PENDING_REVIEW")  # 'DISCOVERED', 'QUARANTINED', 'PENDING_REVIEW', 'APPROVED', 'REJECTED'
     transcript_text = Column(Text, nullable=True)
     content_hash = Column(String, nullable=True)
     transcript_hash = Column(String, nullable=True)
     policy_version = Column(String, default="2026.2")
     source_id = Column(String, nullable=True)
+    submitted_by = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     provenance_metadata = Column(JSON, default=dict)
     
     # Kids Mode & Multilingual Extensions
-    age_min = Column(Integer, default=0)
-    age_max = Column(Integer, default=18)
+    age_min = Column(Integer, nullable=False, default=10)
+    age_max = Column(Integer, nullable=False, default=17)
     content_category = Column(String, default="STEM") # 'STEM', 'Creativity', 'World', 'Life Skills', 'Philosophy & Values', 'World Traditions'
     subcategory = Column(String, nullable=True)
     language = Column(String, default="en") # 'en', 'hi', 'mr', 'gu', 'ta', 'te', 'bn'
     is_cartoon = Column(Boolean, default=False)
     mascot_character = Column(String, nullable=True)
     ai_generated_status = Column(String, default="HUMAN_CREATED") # 'HUMAN_CREATED', 'AI_ASSISTED', 'AI_GENERATED'
-    human_reviewed = Column(Boolean, default=True)
+    human_reviewed = Column(Boolean, default=False)
     interactive_payload = Column(JSON, nullable=True)
 
     # Discovery & Quality Intelligence Extensions
@@ -183,15 +184,15 @@ class ContentItem(Base):
     creator_verified = Column(Boolean, default=False)
     organization_name = Column(String, nullable=True)
     organization_verified = Column(Boolean, default=False)
-    curriculum_alignment_score = Column(Numeric(4, 2), default=0.90)
-    pedagogical_score = Column(Numeric(4, 2), default=0.85)
-    resource_quality_score = Column(Numeric(4, 2), default=0.88)
+    curriculum_alignment_score = Column(Numeric(4, 2), nullable=True, default=None)
+    pedagogical_score = Column(Numeric(4, 2), nullable=True, default=None)
+    resource_quality_score = Column(Numeric(4, 2), nullable=True, default=None)
     why_recommended = Column(JSON, default=list)
     scoring_breakdown = Column(JSON, default=dict)
 
-    checked_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
-    school_id = Column(String, ForeignKey("schools.id", ondelete="SET NULL"), nullable=True)
-    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    checked_at = Column(DateTime, nullable=True, default=None)
+    school_id = Column(String, ForeignKey("schools.id", ondelete="SET NULL"), nullable=True, index=True)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
     quizzes = relationship("Quiz", back_populates="content_item", cascade="all, delete-orphan")
     progress_logs = relationship("StudentProgress", back_populates="content_item", cascade="all, delete-orphan")
@@ -233,8 +234,8 @@ class StudentProgress(Base):
 class Quiz(Base):
     __tablename__ = "quizzes"
     id = Column(String, primary_key=True, default=generate_uuid)
-    content_item_id = Column(String, ForeignKey("content_items.id", ondelete="SET NULL"), nullable=True)
-    school_id = Column(String, ForeignKey("schools.id", ondelete="SET NULL"), nullable=True)
+    content_item_id = Column(String, ForeignKey("content_items.id", ondelete="SET NULL"), nullable=True, index=True)
+    school_id = Column(String, ForeignKey("schools.id", ondelete="SET NULL"), nullable=True, index=True)
     title = Column(String, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
@@ -246,7 +247,7 @@ class Quiz(Base):
 class Question(Base):
     __tablename__ = "questions"
     id = Column(String, primary_key=True, default=generate_uuid)
-    quiz_id = Column(String, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False)
+    quiz_id = Column(String, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False, index=True)
     question_text = Column(String, nullable=False)
     question_type = Column(String, default="multiple_choice")
     options = Column(JSON, nullable=True) # For MCQ: ["Option A", "Option B", ...]
@@ -772,8 +773,8 @@ class ChildProfile(Base):
     xp_score = Column(Integer, default=0)
     streak_count = Column(Integer, default=0)
     stars_count = Column(Integer, default=0)
-    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
-    updated_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc), onupdate=lambda: datetime.datetime.now(datetime.timezone.utc))
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    updated_at = Column(DateTime, nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc), onupdate=lambda: datetime.datetime.now(datetime.timezone.utc))
 
     parent = relationship("User", back_populates="child_profiles")
     activities = relationship("ChildActivity", back_populates="child", cascade="all, delete-orphan")

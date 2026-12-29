@@ -1,15 +1,21 @@
-import React from 'react';
-import { X, Info, CheckCircle2, ShieldCheck, HeartHandshake, Compass } from 'lucide-react';
+import React, { useRef } from 'react';
+import { X, Info, CheckCircle2 } from 'lucide-react';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 
 export default function WhySeeingThisModal({ isOpen, onClose, explanation }) {
+  const closeBtnRef = useRef(null);
+  const dialogRef = useDialogA11y(Boolean(isOpen && explanation), onClose, closeBtnRef);
   if (!isOpen || !explanation) return null;
 
   return (
-    <div className="modal-backdrop">
-      <div className="kids-card" style={{ maxWidth: '500px', width: '100%', padding: '28px 24px', position: 'relative' }}>
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="why-seeing-this-title">
+      <div ref={dialogRef} className="kids-card" style={{ maxWidth: '500px', width: '100%', padding: '28px 24px', position: 'relative' }}>
         
         {/* Close Button */}
         <button
+          ref={closeBtnRef}
+          type="button"
+          aria-label="Close explanation dialog"
           onClick={onClose}
           style={{ position: 'absolute', top: '16px', right: '16px', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
         >
@@ -30,7 +36,7 @@ export default function WhySeeingThisModal({ isOpen, onClose, explanation }) {
             <Info size={22} />
           </div>
           <div>
-            <h3 style={{ fontSize: '1.2rem', fontWeight: 800, margin: 0 }}>
+            <h3 id="why-seeing-this-title" style={{ fontSize: '1.2rem', fontWeight: 800, margin: 0 }}>
               Why was this recommended?
             </h3>
             <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>

@@ -1,11 +1,9 @@
 {
   "manifest_version": 3,
   "name": "EduFeedia Safe Shield — Device-Wide Parental Protection",
-  "version": "1.0.0",
-  "description": "Protects children and students across the entire web by enforcing SafeSearch, blocking mature content, and keeping learning safe.",
+  "version": "1.1.0",
+  "description": "Protects children and students across the web with domain-only checks, SafeSearch enforcement, and pairing-token authentication.",
   "permissions": [
-    "declarativeNetRequest",
-    "declarativeNetRequestWithHostAccess",
     "storage",
     "tabs",
     "webNavigation"

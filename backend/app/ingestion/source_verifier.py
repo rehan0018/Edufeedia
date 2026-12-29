@@ -1,5 +1,6 @@
 import re
 import ipaddress
+import socket
 from urllib.parse import urlparse
 from typing import Dict, Any, List, Optional
 
@@ -137,18 +138,26 @@ class SourceVerifier:
                 if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
                     return False
             except ValueError:
-                # Hostname is a domain name -> verify resolved IP addresses (DNS rebinding defense)
+                # Hostname is a domain name -> verify ALL resolved IP addresses (fail closed on error)
                 try:
-                    import socket
                     addr_info = socket.getaddrinfo(hostname, None)
+                    if not addr_info:
+                        return False
                     for family, socktype, proto, canonname, sockaddr in addr_info:
                         resolved_ip = sockaddr[0]
                         ip_obj = ipaddress.ip_address(resolved_ip)
-                        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+                        if (
+                            ip_obj.is_private
+                            or ip_obj.is_loopback
+                            or ip_obj.is_link_local
+                            or ip_obj.is_reserved
+                            or ip_obj.is_multicast
+                            or ip_obj.is_unspecified
+                        ):
                             return False
                 except Exception:
-                    # If domain fails resolution in strict SSRF mode, allow if matches trusted domain
-                    pass
+                    # Strictly fail closed when DNS cannot be resolved
+                    return False
 
             return True
         except Exception:

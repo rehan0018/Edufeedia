@@ -1,0 +1,40 @@
+# Horizontal scaling & Brotli edge override:
+#   docker compose -f docker-compose.yml -f docker-compose.scale.yml up -d --build --scale api=3
+services:
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.brotli
+
+  api:
+    container_name: ""
+    deploy:
+      replicas: 3
+    environment:
+      - UVICORN_WORKERS=2
+      - DB_POOL_SIZE=5
+      - DB_MAX_OVERFLOW=5
+      - RAG_EMBED_CACHE_MAX_SIZE=1024
+      - EMBEDDING_CACHE_MAX_SIZE=2048
+
+  backup:
+    image: pgvector/pgvector:pg16
+    profiles: ["backup"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGUSER=${POSTGRES_USER:-edufeedia_user}
+      - PGPASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      - PGDATABASE=${POSTGRES_DB:-edufeedia_db}
+      - BACKUP_DIR=/backups
+      - RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./scripts/backup_postgres.sh:/usr/local/bin/backup_postgres.sh:ro
+      - postgres_backups:/backups
+    entrypoint: ["/bin/sh", "/usr/local/bin/backup_postgres.sh"]
+
+volumes:
+  postgres_backups:

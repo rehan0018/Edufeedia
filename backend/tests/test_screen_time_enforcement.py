@@ -82,7 +82,10 @@ class TestScreenTimeEnforcement(unittest.TestCase):
         )
         self.assertEqual(res1.status_code, 200)
 
-        # Ping 2: 60 seconds
+        # Ping 2: 60 seconds (advance server clock in Redis session anchor to simulate authentic elapsed duration)
+        from app.core.redis_client import redis_client
+        import time
+        redis_client.setex(f"student_hb_sess:{self.student_id}", 3600, str(time.time() - 60))
         res2 = client.post(
             "/api/v1/students/heartbeat",
             headers=self.student_headers,
@@ -90,14 +93,14 @@ class TestScreenTimeEnforcement(unittest.TestCase):
         )
         self.assertEqual(res2.status_code, 200)
 
-        # Verify LearningEvents in DB
+        # Verify LearningEvents in DB (first heartbeat anchors clock at 0s, second credits server-measured 60s)
         events = self.db.query(LearningEvent).filter(
             LearningEvent.student_user_id == self.student_id,
             LearningEvent.event_type == "heartbeat"
         ).all()
         self.assertEqual(len(events), 2)
         total_logged = sum(e.verified_seconds for e in events)
-        self.assertEqual(total_logged, 90)
+        self.assertEqual(total_logged, 60)
 
         # Screen time should be 1 minute (90s / 60)
         status_res = client.get("/api/v1/students/screen-time-status", headers=self.student_headers)

@@ -1,6 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 import datetime
+import hashlib
 from typing import Optional, List, Dict, Any
 
 from app.database import get_db
@@ -12,13 +13,19 @@ from app.schemas.schemas import ContentItemOut, ProgressUpdate, ProgressResponse
 from app.core.security import get_current_user, RoleChecker
 from app.core.access_policy import require_learning_access, require_authenticated_user, AccessPolicy
 from app.core.age_policy import StudentAgePolicy
+from app.core.idempotency import abort_idempotent_operation, begin_idempotent_operation, complete_idempotent_operation
+from app.core.rate_limit import make_rate_limit
+from app.core.redis_client import redis_client
 from app.core.tenant_scope import TenantScope
 from app.safety.engine import SafetyEngine
 from app.embeddings.embedder import embed_query, embed_content, cosine_similarity
 
 router = APIRouter(prefix="/content", tags=["content"])
 
-@router.get("/explore")
+_MAX_SEMANTIC_CANDIDATES = 500
+
+
+@router.get("/explore", dependencies=[Depends(make_rate_limit("content_explore", 90, 60))])
 def explore_content(
     query: str = None,
     subject: str = None,
@@ -31,30 +38,62 @@ def explore_content(
     current_user: User = Depends(require_learning_access),
     db: Session = Depends(get_db)
 ):
-    q = TenantScope.content(db, current_user).filter(ContentItem.is_approved == True)
+    bounded_limit = min(100, max(1, limit))
+    bounded_offset = max(0, offset)
+    tenant_key = current_user.school_id or "global"
+    filter_sig = hashlib.sha256(
+        f"{tenant_key}|{query or ''}|{subject or ''}|{grade_level or ''}|{board or ''}|{content_type or ''}|{difficulty or ''}|{bounded_limit}|{bounded_offset}".encode("utf-8")
+    ).hexdigest()[:20]
+    cache_key = f"cache:content_explore:{filter_sig}"
 
-    if query:
-        search = f"%{query}%"
-        q = q.filter(
-            (ContentItem.title.ilike(search)) |
-            (ContentItem.description.ilike(search)) |
-            (ContentItem.topic.ilike(search)) |
-            (ContentItem.subject.ilike(search))
-        )
-    if subject:
-        q = q.filter(ContentItem.subject.ilike(f"%{subject}%"))
-    if grade_level:
-        q = q.filter(ContentItem.grade_level == grade_level)
-    if board:
-        q = q.filter(ContentItem.board == board)
-    if content_type:
-        q = q.filter(ContentItem.type == content_type)
-    if difficulty:
-        q = q.filter(ContentItem.difficulty == difficulty)
+    raw_items = redis_client.get_json(cache_key)
+    if raw_items is None:
+        q = TenantScope.content(db, current_user).filter(ContentItem.is_approved == True)
 
-    items = q.order_by(ContentItem.created_at.desc()).offset(max(0, offset)).limit(min(100, max(1, limit))).all()
+        if query:
+            search = f"%{query}%"
+            q = q.filter(
+                (ContentItem.title.ilike(search)) |
+                (ContentItem.description.ilike(search)) |
+                (ContentItem.topic.ilike(search)) |
+                (ContentItem.subject.ilike(search))
+            )
+        if subject:
+            q = q.filter(ContentItem.subject.ilike(f"%{subject}%"))
+        if grade_level:
+            q = q.filter(ContentItem.grade_level == grade_level)
+        if board:
+            q = q.filter(ContentItem.board == board)
+        if content_type:
+            q = q.filter(ContentItem.type == content_type)
+        if difficulty:
+            q = q.filter(ContentItem.difficulty == difficulty)
 
-    # Get student progress and apply age safety filtering if student
+        items = q.order_by(ContentItem.created_at.desc()).offset(bounded_offset).limit(bounded_limit).all()
+        raw_items = [
+            {
+                "id": item.id,
+                "title": item.title,
+                "description": item.description,
+                "source_url": item.source_url,
+                "source_platform": item.source_platform,
+                "embed_code": item.embed_code,
+                "type": item.type,
+                "board": item.board,
+                "grade_level": item.grade_level,
+                "subject": item.subject,
+                "topic": item.topic,
+                "difficulty": item.difficulty,
+                "duration_minutes": item.duration_minutes,
+                "safety_score": item.safety_score,
+                "edu_score": item.edu_score,
+                "tags": item.tags or [],
+            }
+            for item in items
+        ]
+        redis_client.set_json(cache_key, raw_items, ttl_seconds=60)
+
+    # Overlay per-student progress and age-safety policy dynamically
     completed_ids = set()
     target_age = 10
     if current_user.role == "student":
@@ -69,52 +108,55 @@ def explore_content(
     min_safety = allowed_policy.get("min_safety_score", 80)
 
     results = []
-    for item in items:
+    for item in raw_items:
         if current_user.role == "student":
             is_safe = SafetyEngine.is_safe_for_students(
-                title=item.title,
-                description=item.description or "",
-                tags=item.tags,
+                title=item["title"],
+                description=item.get("description") or "",
+                tags=item.get("tags"),
                 target_age=target_age
             )
-            if not is_safe or (item.safety_score is not None and item.safety_score < min_safety):
+            if not is_safe or (item.get("safety_score") is not None and item["safety_score"] < min_safety):
                 continue
 
         results.append({
-            "id": item.id,
-            "title": item.title,
-            "description": item.description,
-            "source_url": item.source_url,
-            "source_platform": item.source_platform,
-            "embed_code": item.embed_code,
-            "type": item.type,
-            "board": item.board,
-            "grade_level": item.grade_level,
-            "subject": item.subject,
-            "topic": item.topic,
-            "difficulty": item.difficulty,
-            "duration_minutes": item.duration_minutes,
-            "safety_score": item.safety_score,
-            "edu_score": item.edu_score,
-            "is_completed": item.id in completed_ids
+            "id": item["id"],
+            "title": item["title"],
+            "description": item["description"],
+            "source_url": item["source_url"],
+            "source_platform": item["source_platform"],
+            "embed_code": item["embed_code"],
+            "type": item["type"],
+            "board": item["board"],
+            "grade_level": item["grade_level"],
+            "subject": item["subject"],
+            "topic": item["topic"],
+            "difficulty": item["difficulty"],
+            "duration_minutes": item["duration_minutes"],
+            "safety_score": item["safety_score"],
+            "edu_score": item["edu_score"],
+            "is_completed": item["id"] in completed_ids
         })
 
     return results
 
-@router.get("/search")
+@router.get("/search", dependencies=[Depends(make_rate_limit("content_search", 45, 60))])
 def semantic_search_catalog(
     q: str,
     limit: int = 10,
+    offset: int = 0,
     current_user: User = Depends(require_learning_access),
     db: Session = Depends(get_db)
 ):
     """
-    Performs 384-dimensional dense vector embedding semantic search over the tenant-scoped catalog.
-    Matches semantic intent, concepts, and synonyms rather than simple substring matching.
+    Performs bounded 384-dimensional dense vector semantic search over the tenant-scoped catalog.
+    Caps database-side candidate loading and supports limit/offset pagination.
     """
     if not q or not q.strip():
-        return {"query": q, "total_results": 0, "results": []}
+        return {"query": q, "total_results": 0, "limit": limit, "offset": offset, "results": []}
 
+    bounded_limit = min(50, max(1, limit))
+    bounded_offset = max(0, offset)
     target_age = 10
     if current_user.role == "student":
         target_age = StudentAgePolicy.get_student_age(current_user.student_profile)
@@ -123,7 +165,11 @@ def semantic_search_catalog(
     min_safety = allowed_policy.get("min_safety_score", 80)
 
     query_vec = embed_query(q.strip())
-    approved_items = TenantScope.content(db, current_user).filter(ContentItem.is_approved == True).all()
+    base_q = TenantScope.content(db, current_user).filter(ContentItem.is_approved == True)
+    if current_user.role == "student":
+        base_q = base_q.filter(ContentItem.safety_score >= min_safety)
+    # Database-side safety cap prevents loading unbounded catalogs into memory
+    approved_items = base_q.order_by(ContentItem.edu_score.desc(), ContentItem.created_at.desc()).limit(_MAX_SEMANTIC_CANDIDATES).all()
 
     scored_items = []
     for item in approved_items:
@@ -168,11 +214,13 @@ def semantic_search_catalog(
             })
 
     scored_items.sort(key=lambda x: x["relevance_score"], reverse=True)
-    results = scored_items[:limit]
+    results = scored_items[bounded_offset:bounded_offset + bounded_limit]
 
     return {
         "query": q,
-        "total_results": len(results),
+        "total_results": len(scored_items),
+        "limit": bounded_limit,
+        "offset": bounded_offset,
         "results": results
     }
 
@@ -194,22 +242,31 @@ def get_content_item(
 @router.post("/progress", response_model=ProgressResponse)
 def update_progress(
     progress_data: ProgressUpdate,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     current_user: User = Depends(require_learning_access),
     db: Session = Depends(get_db)
 ):
     if current_user.role != "student":
         raise HTTPException(status_code=403, detail="Only students can track personal progress")
 
-    # Screen Time & Bedtime Curfew Enforcement Gate
-    from app.core.screen_time_enforcer import ScreenTimePolicyEnforcer
-    ScreenTimePolicyEnforcer.check_access(db, current_user, action="general")
+    idem_cache_key, cached = begin_idempotent_operation("content_progress", current_user.id, idempotency_key)
+    if cached is not None:
+        return cached
 
-    item = TenantScope.content(db, current_user).filter(
-        ContentItem.id == progress_data.content_item_id,
-        ContentItem.is_approved == True
-    ).first()
-    if not item or not AccessPolicy.can_access_content_item(current_user, item, db):
-        raise HTTPException(status_code=404, detail="Content item not found or not approved for students")
+    try:
+        # Screen Time & Bedtime Curfew Enforcement Gate
+        from app.core.screen_time_enforcer import ScreenTimePolicyEnforcer
+        ScreenTimePolicyEnforcer.check_access(db, current_user, action="general")
+
+        item = TenantScope.content(db, current_user).filter(
+            ContentItem.id == progress_data.content_item_id,
+            ContentItem.is_approved == True
+        ).first()
+        if not item or not AccessPolicy.can_access_content_item(current_user, item, db):
+            raise HTTPException(status_code=404, detail="Content item not found or not approved for students")
+    except Exception:
+        abort_idempotent_operation(idem_cache_key)
+        raise
         
     progress = db.query(StudentProgress).filter(
         StudentProgress.student_user_id == current_user.id,
@@ -300,11 +357,13 @@ def update_progress(
             db.commit()
             progress = existing
     
-    return {
+    resp_payload = {
         "status": "success",
         "completed": progress.progress_percentage == 100,
         "xp_earned": xp_earned
     }
+    complete_idempotent_operation(idem_cache_key, resp_payload)
+    return resp_payload
 
 @router.post("/report", response_model=ContentReportOut)
 def report_content(

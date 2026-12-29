@@ -16,39 +16,47 @@ class TestContentIntelligencePipeline(unittest.TestCase):
         self.db.close()
 
     def test_sha256_canonical_deduplication(self):
-        # 1. First submission of Khan Academy URL
-        res1 = ContentIntelligencePipeline.process_and_stage_source(
-            db=self.db,
-            url="https://www.khanacademy.org/science/biology/cellular-respiration-and-fermentation",
-            title="Cellular Respiration and Glycolysis",
-            description="Detailed guide to aerobic respiration, Krebs cycle, and ATP synthesis in mitochondria.",
-            raw_text="Cellular respiration converts glucose into ATP in the presence of oxygen."
-        )
-        self.assertTrue(res1["success"])
-        self.assertFalse(res1["is_duplicate"])
-        self.assertEqual(res1["subject"], "Science")
-        self.assertIn("CBSE-G", res1["curriculum_code"])
-        source_id = res1["source_id"]
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns):
+            # 1. First submission of Khan Academy URL
+            res1 = ContentIntelligencePipeline.process_and_stage_source(
+                db=self.db,
+                url="https://www.khanacademy.org/science/biology/cellular-respiration-and-fermentation",
+                title="Cellular Respiration and Glycolysis",
+                description="Detailed guide to aerobic respiration, Krebs cycle, and ATP synthesis in mitochondria.",
+                raw_text="Cellular respiration converts glucose into ATP in the presence of oxygen."
+            )
+            self.assertTrue(res1["success"])
+            self.assertFalse(res1["is_duplicate"])
+            self.assertEqual(res1["subject"], "Science")
+            self.assertIn("CBSE-G", res1["curriculum_code"])
+            source_id = res1["source_id"]
 
-        # 2. Duplicate submission should be detected
-        res2 = ContentIntelligencePipeline.process_and_stage_source(
-            db=self.db,
-            url="https://www.khanacademy.org/science/biology/cellular-respiration-and-fermentation",
-            title="Cellular Respiration and Glycolysis",
-            description="Duplicate submission test."
-        )
-        self.assertTrue(res2["success"])
-        self.assertTrue(res2["is_duplicate"])
-        self.assertEqual(res2["source_id"], source_id)
+            # 2. Duplicate submission should be detected
+            res2 = ContentIntelligencePipeline.process_and_stage_source(
+                db=self.db,
+                url="https://www.khanacademy.org/science/biology/cellular-respiration-and-fermentation",
+                title="Cellular Respiration and Glycolysis",
+                description="Duplicate submission test."
+            )
+            self.assertTrue(res2["success"])
+            self.assertTrue(res2["is_duplicate"])
+            self.assertEqual(res2["source_id"], source_id)
 
     def test_source_approval_and_indexing(self):
-        # Ingest PhET simulation URL
-        res = ContentIntelligencePipeline.process_and_stage_source(
-            db=self.db,
-            url="https://phet.colorado.edu/sims/html/forces-and-motion-basics/latest/forces-and-motion-basics_all.html",
-            title="Forces and Motion Interactive Physics Simulation",
-            description="Explore Newton's Second Law of Motion: force equals mass times acceleration (F = ma)."
-        )
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns):
+            # Ingest PhET simulation URL
+            res = ContentIntelligencePipeline.process_and_stage_source(
+                db=self.db,
+                url="https://phet.colorado.edu/sims/html/forces-and-motion-basics/latest/forces-and-motion-basics_all.html",
+                title="Forces and Motion Interactive Physics Simulation",
+                description="Explore Newton's Second Law of Motion: force equals mass times acceleration (F = ma)."
+            )
         self.assertTrue(res["success"])
         source_id = res["source_id"]
 

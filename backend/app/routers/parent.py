@@ -18,11 +18,18 @@ from app.schemas.schemas import (
     ChildProfileCreate, ChildProfileUpdate, ChildProfileOut,
     ChildControlsUpdate, ChildScreenTimeUpdate, ChildContentApprovalRequest, ChildDashboardOut
 )
-from app.core.security import get_current_user, RoleChecker, get_password_hash, verify_password, create_access_token
+from app.core.security import (
+    get_current_user, RoleChecker, get_password_hash, verify_password,
+    create_access_token, create_kids_token, create_parent_verified_token,
+    require_parent_pin_verified, normalize_email
+)
+from app.core.idempotency import abort_idempotent_operation, begin_idempotent_operation, complete_idempotent_operation
+from app.core.redis_client import redis_client
 from app.core.access_policy import AccessPolicy
 from app.core.age_policy import AgeBandPolicy
 from app.core.screen_time_enforcer import get_student_local_times
 from app.config import settings
+from fastapi import Header
 
 router = APIRouter(prefix="/parents", tags=["parents"])
 
@@ -610,7 +617,7 @@ def get_student_screen_time(
 def update_student_screen_time_policy(
     student_id: str,
     policy_data: ScreenTimePolicyUpdate,
-    current_user: User = Depends(RoleChecker(["parent"])),
+    current_user: User = Depends(require_parent_pin_verified),
     db: Session = Depends(get_db)
 ):
     student = db.query(User).filter(User.id == student_id, User.role == "student").first()
@@ -724,7 +731,7 @@ def serialize_child_profile(child: ChildProfile, db: Session) -> Dict[str, Any]:
         "xp_score": child.xp_score or 0,
         "streak_count": child.streak_count or 0,
         "stars_count": child.stars_count or 0,
-        "created_at": child.created_at.isoformat() if child.created_at else now.isoformat()
+        "created_at": child.created_at.isoformat() if child.created_at else datetime.datetime.now(datetime.timezone.utc).isoformat()
     }
 
 
@@ -732,11 +739,38 @@ def serialize_child_profile(child: ChildProfile, db: Session) -> Dict[str, Any]:
 def set_parent_pin(
     pin_data: ParentPinSet,
     current_user: User = Depends(RoleChecker(["parent"])),
+    x_parent_verified_token: str = Header(default=None, alias="X-Parent-Verified-Token"),
     db: Session = Depends(get_db)
 ):
-    """Sets or updates the parent's 4-to-6 digit security PIN for the Parent Gate."""
+    """
+    Sets or updates the parent's 4-to-6 digit security PIN for the Parent Gate.
+    If a PIN is already configured, requires either the current old_pin or a valid
+    X-Parent-Verified-Token step-up header.
+    """
+    if current_user.parent_pin_hash:
+        verified = False
+        if pin_data.old_pin and verify_password(pin_data.old_pin, current_user.parent_pin_hash):
+            verified = True
+        elif x_parent_verified_token:
+            try:
+                from app.core.security import _decode_jwt, is_token_revoked
+                if not is_token_revoked(x_parent_verified_token):
+                    pl = _decode_jwt(x_parent_verified_token)
+                    if pl.get("scope") == "parent_verified" and pl.get("parent_user_id") == current_user.id:
+                        verified = True
+            except Exception:
+                verified = False
+        if not verified:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Current PIN or verified parent session is required to change the PIN."
+            )
+
     current_user.parent_pin_hash = get_password_hash(pin_data.pin)
     db.commit()
+    redis_client.delete(f"pin_attempts:{current_user.id}")
+    redis_client.delete(f"pin_lockout:{current_user.id}")
+    redis_client.delete(f"pin_lock_level:{current_user.id}")
     return {"status": "success", "message": "Parent security PIN updated successfully."}
 
 
@@ -746,23 +780,75 @@ def verify_parent_pin(
     current_user: User = Depends(RoleChecker(["parent"])),
     db: Session = Depends(get_db)
 ):
-    """Verifies the parent PIN to authorize crossing the Parent Gate from Kids Mode."""
-    if not current_user.parent_pin_hash:
-        # In development or explicit demo mode, permit fallback with audit note
-        is_dev_or_demo = settings.ENVIRONMENT == "development" or getattr(settings, "DEMO_MODE", False)
-        if is_dev_or_demo and (pin_data.pin in ["1234", "0000"] or verify_password(pin_data.pin, current_user.password_hash or "")):
-            return ParentPinOut(verified=True, message="PIN verified successfully (Demo Mode).")
+    """
+    Verifies the parent PIN server-side with atomic Redis lockout and growing back-off.
+    Never permits hardcoded demo PIN bypasses. Returns a short-lived step_up_token on success.
+    """
+    lock_key = f"pin_lockout:{current_user.id}"
+    attempts_key = f"pin_attempts:{current_user.id}"
+    level_key = f"pin_lock_level:{current_user.id}"
 
-        # Production / Staging: Strictly fail closed. Never allow default PIN fallback in production.
+    if redis_client.get(lock_key):
+        remaining = max(1, redis_client.ttl(lock_key))
+        return ParentPinOut(
+            verified=False,
+            message=f"Too many incorrect PIN attempts. Locked for {max(1, remaining // 60)} minute(s).",
+            locked_until_seconds=remaining,
+        )
+
+    if not current_user.parent_pin_hash:
         return ParentPinOut(
             verified=False,
             message="Parent PIN is not configured. Please set up a security PIN in settings."
         )
 
     if verify_password(pin_data.pin, current_user.parent_pin_hash):
-        return ParentPinOut(verified=True, message="PIN verified successfully.")
-    else:
-        return ParentPinOut(verified=False, message="Incorrect PIN. Please try again.")
+        redis_client.delete(attempts_key)
+        redis_client.delete(lock_key)
+        redis_client.delete(level_key)
+        step_up_token = create_parent_verified_token(current_user)
+        return ParentPinOut(
+            verified=True,
+            message="PIN verified successfully.",
+            step_up_token=step_up_token,
+        )
+
+    attempts = redis_client.incrby(attempts_key, 1, ttl_seconds=900)
+    if attempts >= 5:
+        lock_level = redis_client.incrby(level_key, 1, ttl_seconds=86400)
+        lock_seconds = min(86400, 900 * (2 ** (lock_level - 1)))
+        redis_client.setex(lock_key, lock_seconds, "locked")
+        redis_client.delete(attempts_key)
+        # Record incident & stage notification for parent awareness
+        try:
+            inc = SafetyIncident(
+                source="parent_pin_gate",
+                category="PIN_LOCKOUT",
+                severity="high",
+                blocked=True,
+                flagged_snippet="Repeated incorrect parent PIN attempts",
+                reason=f"Parent PIN locked for {lock_seconds // 60} minutes after 5 failed attempts.",
+                action_taken="LOCKED",
+                parent_notified=False,
+            )
+            db.add(inc)
+            db.commit()
+            from app.core.notifications import NotificationService
+            if NotificationService.notify_safety_incident(db, inc, current_user):
+                inc.parent_notified = True
+                db.commit()
+        except Exception:
+            db.rollback()
+        return ParentPinOut(
+            verified=False,
+            message=f"Too many incorrect PIN attempts. Locked for {lock_seconds // 60} minute(s).",
+            locked_until_seconds=lock_seconds,
+        )
+
+    return ParentPinOut(
+        verified=False,
+        message=f"Incorrect PIN. {5 - attempts} attempt(s) remaining before temporary lockout."
+    )
 
 
 @router.get("/children", response_model=List[ChildProfileOut])
@@ -899,7 +985,7 @@ def update_child_profile(
 @router.delete("/children/{child_id}")
 def delete_child_profile(
     child_id: str,
-    current_user: User = Depends(RoleChecker(["parent"])),
+    current_user: User = Depends(require_parent_pin_verified),
     db: Session = Depends(get_db)
 ):
     child = db.query(ChildProfile).filter(
@@ -917,7 +1003,7 @@ def delete_child_profile(
 def update_child_controls(
     child_id: str,
     controls: ChildControlsUpdate,
-    current_user: User = Depends(RoleChecker(["parent"])),
+    current_user: User = Depends(require_parent_pin_verified),
     db: Session = Depends(get_db)
 ):
     """Updates child content preferences (interests, categories, content types, parent approved only)."""
@@ -968,7 +1054,7 @@ def update_child_controls(
 def set_content_approval(
     child_id: str,
     req: ChildContentApprovalRequest,
-    current_user: User = Depends(RoleChecker(["parent"])),
+    current_user: User = Depends(require_parent_pin_verified),
     db: Session = Depends(get_db)
 ):
     """Explicitly approves or blocks a specific content item for the child."""
@@ -1012,7 +1098,7 @@ def set_content_approval(
 def update_child_screen_time(
     child_id: str,
     policy_data: ChildScreenTimeUpdate,
-    current_user: User = Depends(RoleChecker(["parent"])),
+    current_user: User = Depends(require_parent_pin_verified),
     db: Session = Depends(get_db)
 ):
     """Updates screen time allowance and bedtime curfew for a child."""
@@ -1196,20 +1282,106 @@ def enter_kids_mode(
     if not child:
         raise HTTPException(status_code=404, detail="Child profile not found.")
 
-    token = create_access_token(
-        data={
-            "sub": current_user.email,
-            "role": "parent",
-            "child_id": child.id,
-            "mode": "kids"
-        }
-    )
+    token = create_kids_token(current_user, child.id)
 
     return {
         "status": "success",
         "message": f"Entering Kids Mode for {child.name}",
         "access_token": token,
+        "scope": "kids",
         "mode": "kids",
         "child": serialize_child_profile(child, db)
     }
+
+
+@router.get("/student/{student_id}/transparency-log", response_model=Dict[str, Any])
+def get_student_transparency_log(
+    student_id: str,
+    limit: int = 50,
+    current_user: User = Depends(RoleChecker(["parent"])),
+    db: Session = Depends(get_db)
+):
+    """
+    Read-only Guardian Transparency Log (D14):
+    Lists metadata-only AuditEvent and AIUsageEvent entries for the verified linked student.
+    Never exposes message or prompt content.
+    """
+    from app.models.models import AuditEvent, AIUsageEvent
+    student = db.query(User).filter(User.id == student_id, User.role == "student").first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student account not found")
+    if not AccessPolicy.can_view_student_data(current_user, student, db=db):
+        raise HTTPException(status_code=403, detail="Access denied: You are not authorized for this student.")
+
+    cap = max(1, min(limit, 100))
+    audit_rows = db.query(AuditEvent).filter(
+        (AuditEvent.actor_id == student_id) | (AuditEvent.resource_id == student_id)
+    ).order_by(AuditEvent.timestamp.desc()).limit(cap).all()
+    ai_rows = db.query(AIUsageEvent).filter(
+        AIUsageEvent.student_id == student_id
+    ).order_by(AIUsageEvent.timestamp.desc()).limit(cap).all()
+
+    return {
+        "student_id": student_id,
+        "audit_events": [
+            {
+                "id": e.id,
+                "action": e.action,
+                "actor_role": e.actor_role,
+                "resource_type": e.resource_type,
+                "status": e.status,
+                "timestamp": e.timestamp.isoformat() if e.timestamp else None,
+            }
+            for e in audit_rows
+        ],
+        "ai_usage_events": [
+            {
+                "id": u.id,
+                "model": u.model,
+                "provider": u.provider,
+                "total_tokens": u.total_tokens,
+                "cost_usd": float(u.cost_usd or 0.0),
+                "status": u.status,
+                "timestamp": u.timestamp.isoformat() if u.timestamp else None,
+            }
+            for u in ai_rows
+        ],
+    }
+
+
+@router.post("/children/{child_id}/screen-time/extend", response_model=Dict[str, Any])
+def extend_child_screen_time_once(
+    child_id: str,
+    extra_minutes: int = 15,
+    idempotency_key: str = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(require_parent_pin_verified),
+    db: Session = Depends(get_db)
+):
+    """Grants a one-time PIN-approved extension today without altering the standing daily limit."""
+    idem_cache_key, cached = begin_idempotent_operation(f"extend_screen_time:{child_id}", current_user.id, idempotency_key)
+    if cached is not None:
+        return cached
+    try:
+        child = db.query(ChildProfile).filter(
+            ChildProfile.id == child_id,
+            ChildProfile.parent_user_id == current_user.id
+        ).first()
+        if not child:
+            raise HTTPException(status_code=404, detail="Child profile not found.")
+        clamped = max(5, min(int(extra_minutes), 60))
+        today_key = f"kids_ext:{child.id}:{datetime.date.today().isoformat()}"
+        new_total = redis_client.incrby(today_key, clamped, ttl_seconds=86400)
+        payload = {
+            "status": "success",
+            "child_id": child.id,
+            "added_minutes": clamped,
+            "total_extension_today_minutes": new_total,
+            "message": f"Granted a one-time {clamped}-minute extension for {child.name} today.",
+        }
+        complete_idempotent_operation(idem_cache_key, payload)
+        return payload
+    except Exception:
+        abort_idempotent_operation(idem_cache_key)
+        raise
+
 

@@ -34,13 +34,61 @@ class ModelPricingTable:
             "completion_per_m": 10.00,
             "currency": "USD"
         },
+        "gpt-4.1-mini": {
+            "provider": "OpenAI",
+            "prompt_per_m": 0.15,
+            "completion_per_m": 0.60,
+            "currency": "USD"
+        },
+        "o3-mini": {
+            "provider": "OpenAI",
+            "prompt_per_m": 1.10,
+            "completion_per_m": 4.40,
+            "currency": "USD"
+        },
         "gemini-1.5-flash": {
             "provider": "Google",
             "prompt_per_m": 0.075,
             "completion_per_m": 0.30,
             "currency": "USD"
         },
+        "gemini-2.0-flash": {
+            "provider": "Google",
+            "prompt_per_m": 0.10,
+            "completion_per_m": 0.40,
+            "currency": "USD"
+        },
+        "gemini-2.5-flash": {
+            "provider": "Google",
+            "prompt_per_m": 0.10,
+            "completion_per_m": 0.40,
+            "currency": "USD"
+        },
+        "gemini-1.5-pro": {
+            "provider": "Google",
+            "prompt_per_m": 1.25,
+            "completion_per_m": 5.00,
+            "currency": "USD"
+        },
+        "text-embedding-3-small": {
+            "provider": "OpenAI",
+            "prompt_per_m": 0.02,
+            "completion_per_m": 0.0,
+            "currency": "USD"
+        },
+        "text-embedding-004": {
+            "provider": "Google",
+            "prompt_per_m": 0.025,
+            "completion_per_m": 0.0,
+            "currency": "USD"
+        },
         "claude-3-5-sonnet": {
+            "provider": "Anthropic",
+            "prompt_per_m": 3.00,
+            "completion_per_m": 15.00,
+            "currency": "USD"
+        },
+        "claude-3-7-sonnet": {
             "provider": "Anthropic",
             "prompt_per_m": 3.00,
             "completion_per_m": 15.00,

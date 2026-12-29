@@ -11,8 +11,14 @@ from pydantic import BaseModel, EmailStr
 from app.database import get_db
 from app.models.models import (
     User, StudentProfile, QuizAttempt, StudentProgress,
-    SpacedRepetitionSchedule, UserInteraction, ParentalConsentLog, parent_student_links, School
+    SpacedRepetitionSchedule, UserInteraction, ParentalConsentLog, parent_student_links, School,
+    LearningEvent, RewardLedger, MisconceptionLog, TopicMastery, StudentMasteryHistory,
+    EmpiricalLearningGainRecord, AIUsageEvent, SafetyIncident, DiscoveryQueryLog,
+    ParentalScreenTimePolicy, UserBadge, ChildProfile, ContentReport,
+    PendingGuardianInvitation, ConsentRecord,
 )
+from app.core.consent_service import ConsentService
+from app.core.age_policy import ProcessingPurpose
 from app.core.security import get_current_user, RoleChecker, get_password_hash
 from app.core.redis_client import redis_client
 from app.core.email_service import email_service
@@ -153,8 +159,8 @@ def request_parent_verification(
             detail="Student account not found."
         )
 
-    # Cross-school protection for school admin
-    if current_user.role == "school_admin" and student.school_id != current_user.school_id:
+    # Cross-school protection for school admin (fail closed if school_id missing)
+    if current_user.role == "school_admin" and (not current_user.school_id or student.school_id != current_user.school_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cross-school student consent request forbidden."
@@ -360,6 +366,23 @@ def verify_parent_otp(
         ).values(is_verified=True)
     )
 
+    # Sync ConsentService ConsentRecord rows so DPDP Section 9 gate unlocks immediately
+    scopes = req.consent_scope or ["curriculum_access", "ai_socratic_tutor", "analytics_tracking"]
+    for scope_name in scopes:
+        purpose_key = ProcessingPurpose.AI_SOCRATIC_TUTOR.value if scope_name in ("ai_socratic_tutor", "ai_socratic_tutoring") else (
+            ProcessingPurpose.PERSONALIZED_RECOMMENDATIONS.value if scope_name in ("curriculum_access", "personalized_recommendations", "curriculum_recommendations") else (
+                ProcessingPurpose.ANALYTICS_AGGREGATION.value if scope_name in ("analytics_tracking", "analytics_aggregation") else scope_name
+            )
+        )
+        ConsentService.grant_consent(
+            db=db,
+            student_id=student.id,
+            guardian_id=parent.id,
+            purpose=purpose_key,
+            scope=scope_name,
+            method="GUARDIAN_EMAIL_OTP",
+        )
+
     db.commit()
     db.refresh(log_entry)
 
@@ -406,7 +429,7 @@ def revoke_parental_consent(
         student_check = db.query(User).filter(User.id == target_student_id, User.role == "student").first()
         if not student_check:
             raise HTTPException(status_code=404, detail="Student not found.")
-        if student_check.school_id != current_user.school_id:
+        if not current_user.school_id or student_check.school_id != current_user.school_id:
             raise HTTPException(status_code=403, detail="Cross-school operation forbidden.")
 
     student = db.query(User).filter(User.id == target_student_id, User.role == "student").first()
@@ -428,6 +451,12 @@ def revoke_parental_consent(
     # Decouple identity verification from consent: update parental consent status on profile
     if student.student_profile:
         student.student_profile.parental_consent_status = "REVOKED"
+
+    # Immediately revoke all ConsentRecord entries and purge Redis session caches
+    for rec in db.query(ConsentRecord).filter(ConsentRecord.student_user_id == student.id).all():
+        ConsentService.revoke_consent(db=db, student_id=student.id, purpose=rec.processing_purpose)
+    ConsentService.revoke_consent(db=db, student_id=student.id, purpose=ProcessingPurpose.AI_SOCRATIC_TUTOR.value)
+    ConsentService.revoke_consent(db=db, student_id=student.id, purpose=ProcessingPurpose.PERSONALIZED_RECOMMENDATIONS.value)
 
     db.commit()
     db.refresh(log_entry)
@@ -512,54 +541,117 @@ def export_student_data(
 
 @router.delete("/delete-my-data")
 def delete_student_data(
+    student_id: Optional[str] = None,
     current_user: User = Depends(RoleChecker(["student", "parent", "school_admin"])),
     db: Session = Depends(get_db)
 ):
     """
-    GDPR-K / COPPA Right to Be Forgotten: Permanently deletes and anonymizes
-    the minor's learning records while preserving immutable compliance tombstone logs.
+    DPDP / GDPR-K / COPPA Right to Erasure: Permanently deletes user-owned rows across all
+    data tables and anonymizes the account while preserving compliance tombstones.
     """
-    student_id = current_user.id
-    if current_user.role == "parent" and hasattr(current_user, "students_linked") and current_user.students_linked:
-        student_id = current_user.students_linked[0].id
+    target_id = current_user.id
+    if current_user.role == "parent":
+        if student_id:
+            link = db.query(parent_student_links).filter(
+                parent_student_links.c.parent_user_id == current_user.id,
+                parent_student_links.c.student_user_id == student_id,
+                parent_student_links.c.is_verified == True,
+            ).first()
+            if not link:
+                raise HTTPException(status_code=403, detail="Not authorized to erase this student's data.")
+            target_id = student_id
+        else:
+            verified_link = db.query(parent_student_links).filter(
+                parent_student_links.c.parent_user_id == current_user.id,
+                parent_student_links.c.is_verified == True,
+            ).first()
+            if verified_link:
+                target_id = verified_link.student_user_id
+    elif current_user.role == "school_admin":
+        if not student_id:
+            raise HTTPException(status_code=400, detail="student_id is required for school administrator erasure requests.")
+        student_check = db.query(User).filter(User.id == student_id, User.role == "student").first()
+        if not student_check:
+            raise HTTPException(status_code=404, detail="Student not found.")
+        if not current_user.school_id or student_check.school_id != current_user.school_id:
+            raise HTTPException(status_code=403, detail="Cross-school erasure request forbidden.")
+        target_id = student_id
 
-    # 1. Delete associated attempts, progress, schedules, and interactions
-    db.query(QuizAttempt).filter(QuizAttempt.student_user_id == student_id).delete()
-    db.query(StudentProgress).filter(StudentProgress.student_user_id == student_id).delete()
-    db.query(SpacedRepetitionSchedule).filter(SpacedRepetitionSchedule.student_user_id == student_id).delete()
-    db.query(UserInteraction).filter(UserInteraction.user_id == student_id).delete()
+    # 1. Purge all user-owned learning, behavioral, telemetry, safety, and profile records
+    db.query(QuizAttempt).filter(QuizAttempt.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(StudentProgress).filter(StudentProgress.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(SpacedRepetitionSchedule).filter(SpacedRepetitionSchedule.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(UserInteraction).filter(UserInteraction.user_id == target_id).delete(synchronize_session=False)
+    db.query(LearningEvent).filter(LearningEvent.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(RewardLedger).filter(RewardLedger.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(MisconceptionLog).filter(MisconceptionLog.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(TopicMastery).filter(TopicMastery.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(StudentMasteryHistory).filter(StudentMasteryHistory.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(EmpiricalLearningGainRecord).filter(EmpiricalLearningGainRecord.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(AIUsageEvent).filter(AIUsageEvent.student_id == target_id).delete(synchronize_session=False)
+    db.query(SafetyIncident).filter(SafetyIncident.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(DiscoveryQueryLog).filter(DiscoveryQueryLog.student_user_id == target_id).delete(synchronize_session=False)
+    db.query(ParentalScreenTimePolicy).filter(
+        (ParentalScreenTimePolicy.student_user_id == target_id) | (ParentalScreenTimePolicy.parent_user_id == target_id)
+    ).delete(synchronize_session=False)
+    db.query(UserBadge).filter(UserBadge.user_id == target_id).delete(synchronize_session=False)
+    db.query(ContentReport).filter(ContentReport.reporter_user_id == target_id).delete(synchronize_session=False)
+    db.query(PendingGuardianInvitation).filter(PendingGuardianInvitation.student_user_id == target_id).delete(synchronize_session=False)
 
-    # 2. Record immutable compliance tombstone (never wipe audit history completely)
+    child_ids = [c.id for c in db.query(ChildProfile.id).filter(ChildProfile.parent_user_id == target_id).all()]
+    if child_ids:
+        db.query(SafetyIncident).filter(SafetyIncident.child_profile_id.in_(child_ids)).delete(synchronize_session=False)
+        for ch in db.query(ChildProfile).filter(ChildProfile.id.in_(child_ids)).all():
+            db.delete(ch)
+
+    for cr in db.query(ConsentRecord).filter(ConsentRecord.student_user_id == target_id).all():
+        cr.status = "REVOKED"
+        cr.revoked_at = datetime.datetime.now(datetime.timezone.utc)
+
     tombstone = ParentalConsentLog(
-        student_user_id=student_id,
+        student_user_id=target_id,
         parent_user_id=current_user.id if current_user.role == "parent" else None,
         parent_email="redacted_gdpr_purge@anonymized.local",
         consent_status="anonymized_purge_retained_for_compliance",
         verification_method="legal_erasure_request",
         consent_scope=[],
         granted_at=None,
-        revoked_at=datetime.datetime.now(datetime.timezone.utc)
+        revoked_at=datetime.datetime.now(datetime.timezone.utc),
     )
     db.add(tombstone)
 
-    # 3. Anonymize user profile
-    student = db.query(User).filter(User.id == student_id).first()
-    if student:
-        student.email = f"anonymized_{secrets.token_hex(6)}@deleted.edufeedia.local"
-        student.first_name = "Anonymized"
-        student.last_name = "Student"
-        student.is_verified = False
+    target_user = db.query(User).filter(User.id == target_id).first()
+    if target_user:
+        target_user.email = f"anonymized_{secrets.token_hex(8)}@deleted.edufeedia.local"
+        target_user.first_name = "Anonymized"
+        target_user.last_name = "User"
+        target_user.password_hash = None
+        target_user.google_id = None
+        target_user.parent_pin_hash = None
+        target_user.is_verified = False
+        target_user.email_verified = False
+        target_user.identity_verified = False
+        target_user.account_status = "DEACTIVATED"
+        target_user.token_version = (target_user.token_version or 1) + 1
 
-    profile = db.query(StudentProfile).filter(StudentProfile.user_id == student_id).first()
+    profile = db.query(StudentProfile).filter(StudentProfile.user_id == target_id).first()
     if profile:
         profile.xp_score = 0
         profile.streak_count = 0
         profile.interests = []
+        profile.learning_preference = []
+        profile.date_of_birth = None
+        profile.parental_consent_status = "REVOKED"
+        profile.learning_access_status = "RESTRICTED"
 
     db.commit()
+
+    redis_client.delete_pattern(f"tutor:session:{target_id}:*")
+    redis_client.delete_pattern(f"rec:feed:{target_id}:*")
+    redis_client.delete_pattern(f"ai:session:{target_id}:*")
 
     return {
         "status": "success",
         "message": "All personal records and learning history have been permanently purged and anonymized. Compliance record preserved.",
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }

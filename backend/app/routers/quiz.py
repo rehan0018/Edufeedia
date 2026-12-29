@@ -271,6 +271,7 @@ def create_custom_quiz(
 
     new_quiz = Quiz(
         content_item_id=request.content_item_id,
+        school_id=current_user.school_id,
         title=request.title
     )
     db.add(new_quiz)
@@ -319,6 +320,7 @@ def generate_ai_quiz(
     # Persist the generated quiz
     new_quiz = Quiz(
         content_item_id=request.content_item_id,
+        school_id=current_user.school_id,
         title=f"{request.topic} AI Concept Check"
     )
     db.add(new_quiz)

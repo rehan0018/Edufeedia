@@ -1,5 +1,7 @@
 import React from 'react';
-import { Play, Sparkles, Clock, Brain, Target, RotateCcw, AlertTriangle, Loader2, AlertCircle } from 'lucide-react';
+import { Play, Sparkles, Clock, Brain, Target, RotateCcw, AlertTriangle } from 'lucide-react';
+import { SkeletonList } from './Skeleton';
+import StateMessage from './StateMessage';
 
 export default function DailyPlanFeed({ dailyPlan, user, loading, error, onSelectLesson, onOpenQuiz, onOpenTutor, onRetry }) {
   const items = dailyPlan?.items || [];
@@ -60,32 +62,19 @@ export default function DailyPlanFeed({ dailyPlan, user, loading, error, onSelec
 
       {/* Loading State */}
       {loading && (
-        <div style={{ textAlign: 'center', padding: '40px 0', color: 'var(--brand-primary)' }}>
-          <Loader2 size={32} className="spin" style={{ margin: '0 auto 12px auto' }} />
-          <p>Generating personalized learning plan from recommendation engine...</p>
-        </div>
+        <SkeletonList count={3} rowHeight="128px" label="Generating personalized learning plan..." />
       )}
 
       {/* Error State */}
       {error && !loading && (
-        <div style={{
-          padding: '18px 24px',
-          borderRadius: 'var(--radius-md)',
-          background: 'rgba(255, 122, 89, 0.12)',
-          border: '1px solid var(--accent-coral)',
-          color: 'var(--accent-coral)',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          marginBottom: '24px'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <AlertCircle size={20} />
-            <span>{error}</span>
-          </div>
-          <button className="btn btn-outline btn-sm" onClick={onRetry}>
-            Retry
-          </button>
+        <div style={{ marginBottom: '24px' }}>
+          <StateMessage
+            variant="error"
+            title="Could not load today's learning plan"
+            description={error}
+            actionLabel="Retry"
+            onAction={onRetry}
+          />
         </div>
       )}
 

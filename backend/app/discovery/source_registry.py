@@ -247,14 +247,6 @@ class SourceAuthorityRegistry:
             "subject": "Primary & Middle School Science",
             "verified": True,
             "boards": ["CBSE", "Global"]
-        },
-        "edufeedia originals": {
-            "name": "Edufeedia Originals",
-            "tier": "TIER_A",
-            "score": 1.00,
-            "subject": "Curriculum Socratic Animated Explanations",
-            "verified": True,
-            "boards": ["CBSE", "ICSE", "State Board"]
         }
     }
 

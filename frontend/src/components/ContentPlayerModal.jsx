@@ -1,33 +1,14 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useRef } from 'react';
 import { X, CheckCircle2, Brain, Sparkles, AlertTriangle, Loader2, RefreshCw, ArrowRight } from 'lucide-react';
-import { recordLessonProgress } from '../services/api';
+import { recordLessonProgress, logRecommendationInteraction } from '../services/api';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 
 export default function ContentPlayerModal({ lesson, onClose, onCompleteAndQuiz, onOpenTutor }) {
   const [submitting, setSubmitting] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [progressSaved, setProgressSaved] = useState(false);
   const closeBtnRef = useRef(null);
-
-  // Focus management and Escape key handling
-  useEffect(() => {
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-
-    // Focus close button on mount
-    closeBtnRef.current?.focus();
-
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [onClose]);
+  const dialogRef = useDialogA11y(Boolean(lesson), onClose, closeBtnRef);
 
   if (!lesson) return null;
 
@@ -58,6 +39,7 @@ export default function ContentPlayerModal({ lesson, onClose, onCompleteAndQuiz,
     setSaveError('');
     try {
       await recordLessonProgress(lesson.id, 100);
+      logRecommendationInteraction(lesson.id, 'complete', 0).catch(() => {});
       setProgressSaved(true);
       if (andQuiz) {
         onCompleteAndQuiz(lesson);
@@ -91,6 +73,7 @@ export default function ContentPlayerModal({ lesson, onClose, onCompleteAndQuiz,
       }}
     >
       <div
+        ref={dialogRef}
         className="glass-panel"
         style={{
           width: '100%',
@@ -131,16 +114,13 @@ export default function ContentPlayerModal({ lesson, onClose, onCompleteAndQuiz,
 
         {/* Video Embed Player or Safe Player Card */}
         {embedSrc ? (
-          <div style={{
-            position: 'relative',
-            paddingBottom: '56.25%',
-            height: 0,
-            borderRadius: 'var(--radius-md)',
-            overflow: 'hidden',
-            background: '#000',
-            marginBottom: '20px',
-            boxShadow: 'var(--shadow-md)'
-          }}>
+          <div
+            className="cls-media-16x9"
+            style={{
+              marginBottom: '20px',
+              boxShadow: 'var(--shadow-md)'
+            }}
+          >
             <iframe
               style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', border: 0 }}
               src={embedSrc}

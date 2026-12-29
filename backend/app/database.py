@@ -20,14 +20,19 @@ if DATABASE_URL.startswith("sqlite"):
         except Exception:
             pass
 else:
-    # Production PostgreSQL connection pool configuration
+    # Production PostgreSQL connection pool configuration sized per worker
+    import os
+    _pool_size = int(os.getenv("DB_POOL_SIZE", "5"))
+    _max_overflow = int(os.getenv("DB_MAX_OVERFLOW", "10"))
+    _stmt_timeout_ms = int(os.getenv("DB_STATEMENT_TIMEOUT_MS", "15000"))
     engine = create_engine(
         DATABASE_URL,
-        pool_size=20,
-        max_overflow=40,
+        pool_size=_pool_size,
+        max_overflow=_max_overflow,
         pool_timeout=30,
         pool_pre_ping=True,
-        pool_recycle=300
+        pool_recycle=300,
+        connect_args={"options": f"-c statement_timeout={_stmt_timeout_ms}"},
     )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

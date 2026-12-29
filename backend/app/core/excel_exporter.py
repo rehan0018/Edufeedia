@@ -7,7 +7,7 @@ from openpyxl.utils import get_column_letter
 
 from app.models.models import (
     User, StudentProfile, ContentItem, QuizAttempt,
-    UserInteraction, Flashcard, ClassAssignment, SpacedRepetitionSchedule
+    UserInteraction, Flashcard, ClassAssignment, SchoolClass, SpacedRepetitionSchedule
 )
 
 # Output Excel path in the project root

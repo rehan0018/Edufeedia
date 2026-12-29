@@ -23,23 +23,31 @@ class TestContentIngestion(unittest.TestCase):
         cls.teacher_headers = {"Authorization": f"Bearer {t_res.json()['access_token']}"}
 
     def test_source_verifier_trusted_whitelist(self):
-        # Trusted YouTube Safe EDU
-        res = SourceVerifier.verify_url("https://www.youtube.com/watch?v=3nL2_O1wZ5Y")
-        self.assertTrue(res["is_verified"])
-        self.assertTrue(res["is_trusted_domain"])
-        self.assertIn("youtube-nocookie.com/embed", res["embed_code"])
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns):
+            # Trusted YouTube Safe EDU
+            res = SourceVerifier.verify_url("https://www.youtube.com/watch?v=3nL2_O1wZ5Y")
+            self.assertTrue(res["is_verified"])
+            self.assertTrue(res["is_trusted_domain"])
+            self.assertIn("youtube-nocookie.com/embed", res["embed_code"])
 
-        # Trusted Khan Academy
-        res_khan = SourceVerifier.verify_url("https://www.khanacademy.org/math/algebra/quadratics")
-        self.assertTrue(res_khan["is_verified"])
-        self.assertEqual(res_khan["platform"], "Khan Academy")
+            # Trusted Khan Academy
+            res_khan = SourceVerifier.verify_url("https://www.khanacademy.org/math/algebra/quadratics")
+            self.assertTrue(res_khan["is_verified"])
+            self.assertEqual(res_khan["platform"], "Khan Academy")
 
     def test_source_verifier_blocked_entertainment(self):
-        # Social distraction platform
-        res_tiktok = SourceVerifier.verify_url("https://www.tiktok.com/@funnyclips/video/12345")
-        self.assertFalse(res_tiktok["is_verified"])
-        self.assertFalse(res_tiktok["is_trusted_domain"])
-        self.assertIn("blocked", res_tiktok["reason"].lower())
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns):
+            # Social distraction platform
+            res_tiktok = SourceVerifier.verify_url("https://www.tiktok.com/@funnyclips/video/12345")
+            self.assertFalse(res_tiktok["is_verified"])
+            self.assertFalse(res_tiktok["is_trusted_domain"])
+            self.assertIn("blocked", res_tiktok["reason"].lower())
 
     def test_metadata_extractor_calculations(self):
         meta = MetadataExtractor.extract_metadata(
@@ -54,18 +62,28 @@ class TestContentIngestion(unittest.TestCase):
         self.assertGreater(meta["edu_score"], 60)
 
     def test_ingestion_api_flow(self):
-        # Submit valid educational URL
-        submit_res = client.post(
-            "/api/v1/content/ingestion/submit",
-            headers=self.teacher_headers,
-            json={
-                "url": "https://www.khanacademy.org/science/biology/cellular-respiration",
-                "title": "Cellular Respiration and ATP Synthesis",
-                "description": "Comprehensive explanation of glycolysis, Krebs cycle, and mitochondria electron transport.",
-                "board": "CBSE",
-                "content_type": "reading"
-            }
-        )
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        fake_html = {
+            "success": True,
+            "title": "Cellular Respiration and ATP Synthesis",
+            "extracted_text": "Comprehensive biology lesson explaining glycolysis, Krebs cycle, cellular respiration, and mitochondria electron transport chain."
+        }
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns), \
+             patch("app.ingestion.state_machine.HTMLExtractor.fetch_and_extract", return_value=fake_html):
+            # Submit valid educational URL
+            submit_res = client.post(
+                "/api/v1/content/ingestion/submit",
+                headers=self.teacher_headers,
+                json={
+                    "url": "https://www.khanacademy.org/science/biology/cellular-respiration",
+                    "title": "Cellular Respiration and ATP Synthesis",
+                    "description": "Comprehensive explanation of glycolysis, Krebs cycle, and mitochondria electron transport.",
+                    "board": "CBSE",
+                    "content_type": "reading"
+                }
+            )
         self.assertEqual(submit_res.status_code, 201)
         data = submit_res.json()
         self.assertTrue(data["success"])

@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, BookOpen, PlayCircle, CheckCircle2, Award, Clock, ShieldCheck, Sparkles, Filter, RefreshCw, AlertCircle } from 'lucide-react';
+import { Search, BookOpen, PlayCircle, CheckCircle2, Award, Clock, ShieldCheck, Sparkles, Filter } from 'lucide-react';
 import { fetchExploreCatalog } from '../services/api';
+import { SkeletonCardGrid } from './Skeleton';
+import StateMessage from './StateMessage';
 
 const SUBJECT_CATEGORIES = ['All', 'Computer Science', 'Science', 'Mathematics', 'Coding', 'Space'];
 
@@ -139,61 +141,34 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
 
       {/* Actionable Error State */}
       {error && (
-        <div
-          role="alert"
-          style={{
-            padding: '14px 18px',
-            borderRadius: 'var(--radius-md)',
-            background: 'rgba(255, 122, 89, 0.12)',
-            border: '1px solid var(--accent-coral)',
-            color: 'var(--accent-coral)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '12px',
-            marginBottom: '24px'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <AlertCircle size={18} />
-            <span>{error}</span>
-          </div>
-          <button
-            type="button"
-            className="btn btn-outline btn-sm"
-            onClick={() => fetchItems(true)}
-            style={{ display: 'flex', alignItems: 'center', gap: '6px', borderColor: 'var(--accent-coral)', color: 'var(--accent-coral)' }}
-          >
-            <RefreshCw size={14} /> Retry Search
-          </button>
+        <div style={{ marginBottom: '24px' }}>
+          <StateMessage
+            variant="error"
+            title="Could not load curriculum catalog"
+            description={error}
+            actionLabel="Retry Search"
+            onAction={() => fetchItems(true)}
+          />
         </div>
       )}
 
       {/* Loading state */}
       {loading ? (
-        <div style={{ textAlign: 'center', padding: '60px 0', color: 'var(--text-secondary)' }}>
-          <div className="spinner" style={{ margin: '0 auto 16px auto' }}></div>
-          <p>Querying verified curriculum resources...</p>
-        </div>
+        <SkeletonCardGrid count={6} label="Querying verified curriculum resources..." />
       ) : catalog.length === 0 ? (
-        <div className="glass-panel" style={{ textAlign: 'center', padding: '60px 24px' }}>
-          <BookOpen size={48} style={{ color: 'var(--text-muted)', marginBottom: '16px' }} />
-          <h3 style={{ fontSize: '1.2rem', marginBottom: '8px' }}>No matching curriculum items found</h3>
-          <p style={{ color: 'var(--text-secondary)', maxWidth: '400px', margin: '0 auto 16px auto' }}>
-            Try adjusting your search keywords or switching subject filters to discover lessons.
-          </p>
-          <button
-            className="btn btn-outline btn-sm"
-            onClick={() => { setSearchQuery(''); setSelectedSubject('All'); setSelectedGrade(''); }}
-          >
-            Clear Filters
-          </button>
-        </div>
+        <StateMessage
+          variant="empty"
+          icon={BookOpen}
+          title="No matching curriculum items found"
+          description="Try adjusting your search keywords or switching subject filters to discover lessons."
+          actionLabel="Clear Filters"
+          onAction={() => { setSearchQuery(''); setSelectedSubject('All'); setSelectedGrade(''); }}
+        />
       ) : (
         /* Catalog Cards Grid */
         <div style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 320px), 1fr))',
           gap: '20px'
         }}>
           {catalog.map((item) => (

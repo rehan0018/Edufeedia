@@ -172,11 +172,26 @@ class AccessPolicy:
         if caller.role in ["super_admin", "admin"]:
             return True
 
-        if caller.role in ["school_admin", "teacher"]:
+        if caller.role == "school_admin":
             authorized = caller.school_id is not None and caller.school_id == target_student.school_id
             if not authorized:
                 cls.log_violation(caller, "VIEW_STUDENT_DATA", f"Cross-school attempt on student {target_student.id}")
             return authorized
+
+        if caller.role == "teacher":
+            if caller.school_id is None or caller.school_id != target_student.school_id:
+                cls.log_violation(caller, "VIEW_STUDENT_DATA", f"Cross-school attempt on student {target_student.id}")
+                return False
+            # Scope teacher access strictly to students in their assigned classes when db is available
+            if db is not None and target_student.student_profile and target_student.student_profile.class_id:
+                is_assigned = db.query(teacher_classes).filter(
+                    teacher_classes.c.teacher_user_id == caller.id,
+                    teacher_classes.c.class_id == target_student.student_profile.class_id,
+                ).first() is not None
+                if not is_assigned:
+                    cls.log_violation(caller, "VIEW_STUDENT_DATA", f"Teacher not assigned to student {target_student.id}'s class")
+                    return False
+            return True
 
         if caller.role == "parent":
             # If db session is available, perform explicit relational join lookup with is_verified == True
@@ -381,3 +396,13 @@ def require_parent(current_user: User = Depends(get_current_user)) -> User:
             detail="Parent or guardian credentials required."
         )
     return current_user
+
+def require_consent_dependency(purpose: str):
+    """FastAPI dependency factory enforcing purpose-specific verifiable consent."""
+    def _checker(
+        current_user: User = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> User:
+        AccessPolicy.require_consent(current_user, purpose, db)
+        return current_user
+    return _checker

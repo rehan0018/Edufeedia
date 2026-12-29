@@ -115,7 +115,7 @@ export default function LearningNavigator({ onOpenLesson, onOpenTutor }) {
     } else if (onOpenLesson) {
       onOpenLesson(resource);
     } else {
-      window.open(resource.source_url, '_blank');
+      window.open(resource.source_url, '_blank', 'noopener,noreferrer');
     }
 
     // Record dwell/click engagement
@@ -1203,18 +1203,37 @@ export default function LearningNavigator({ onOpenLesson, onOpenTutor }) {
               <X size={18} /> Close Lab
             </button>
           </div>
-          <iframe
-            src={activeSimulation.embed_url}
-            title={activeSimulation.title}
-            style={{
-              flex: 1,
-              width: '100%',
-              border: 'none',
-              background: '#FFFFFF',
-              borderRadius: '0 0 16px 16px'
-            }}
-            allowFullScreen
-          />
+          {(() => {
+            const ALLOWED_SIM_HOSTS = ['phet.colorado.edu', 'www.youtube-nocookie.com', 'player.vimeo.com', 'scratch.mit.edu'];
+            let safeEmbedUrl = null;
+            try {
+              const parsed = new URL(activeSimulation.embed_url);
+              if (parsed.protocol === 'https:' && ALLOWED_SIM_HOSTS.some(h => parsed.hostname === h || parsed.hostname.endsWith('.' + h))) {
+                safeEmbedUrl = parsed.toString();
+              }
+            } catch {
+              safeEmbedUrl = null;
+            }
+            return safeEmbedUrl ? (
+              <iframe
+                src={safeEmbedUrl}
+                title={activeSimulation.title}
+                sandbox="allow-scripts allow-same-origin allow-forms"
+                referrerPolicy="no-referrer"
+                style={{
+                  flex: 1,
+                  width: '100%',
+                  border: 'none',
+                  background: '#FFFFFF',
+                  borderRadius: '0 0 16px 16px'
+                }}
+              />
+            ) : (
+              <div style={{ padding: '40px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                This simulation host is not on the approved embed allowlist.
+              </div>
+            );
+          })()}
         </div>
       )}
 

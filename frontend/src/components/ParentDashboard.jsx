@@ -18,6 +18,7 @@ import {
   updateStudentScreenTimePolicy,
   enterKidsMode
 } from '../services/api';
+import ParentSafetyPanel from './ParentSafetyPanel';
 
 const MASCOT_OPTIONS = [
   { id: 'lion', name: 'Leo the Lion 🦁', emoji: '🦁', color: '#FFD166' },
@@ -43,7 +44,7 @@ const CONTENT_TYPES_LIST = [
   { id: 'craft_rhyme', label: 'Creative DIYs & Sing-Along Rhymes', icon: '🎵' }
 ];
 
-export default function ParentDashboard({ onLaunchKidsMode }) {
+export default function ParentDashboard({ onLaunchKidsMode, onOpenPrivacy }) {
   // Mode: 'kids' (Young children 0-10) or 'student' (Adolescent 11-17)
   const [activeSection, setActiveSection] = useState('kids');
 
@@ -1359,6 +1360,11 @@ export default function ParentDashboard({ onLaunchKidsMode }) {
           </div>
         </div>
       )}
+      <ParentSafetyPanel
+        studentId={activeSection === 'student' ? (studentData?.student?.student_id || null) : null}
+        childId={activeSection === 'kids' ? selectedChildId : null}
+        onOpenPrivacy={onOpenPrivacy}
+      />
     </div>
   );
 }

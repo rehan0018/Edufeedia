@@ -1,46 +1,53 @@
 document.addEventListener("DOMContentLoaded", () => {
-  const parentGateBtn = document.getElementById("parentGateBtn");
-  const pinBox = document.getElementById("pinBox");
-  const pinInput = document.getElementById("pinInput");
-  const verifyPinBtn = document.getElementById("verifyPinBtn");
-  const pinFeedback = document.getElementById("pinFeedback");
+  const pairStatus = document.getElementById("pairStatus");
+  const childLabel = document.getElementById("childLabel");
+  const apiBaseInput = document.getElementById("apiBaseUrl");
+  const appBaseInput = document.getElementById("appBaseUrl");
+  const childLabelInput = document.getElementById("childLabelInput");
+  const tokenInput = document.getElementById("deviceToken");
+  const saveBtn = document.getElementById("saveBtn");
+  const openParentBtn = document.getElementById("openParentBtn");
+  const feedback = document.getElementById("feedback");
 
-  parentGateBtn.addEventListener("click", () => {
-    pinBox.style.display = pinBox.style.display === "block" ? "none" : "block";
+  function refresh() {
+    chrome.runtime.sendMessage({ type: "GET_CONFIG" }, (res) => {
+      if (!res) return;
+      pairStatus.textContent = res.paired ? "Paired & Active" : "Not Paired";
+      pairStatus.style.color = res.paired ? "#059669" : "#DC2626";
+      childLabel.textContent = res.childLabel || "Unpaired Device";
+      apiBaseInput.value = res.apiBaseUrl || "";
+      appBaseInput.value = res.appBaseUrl || "";
+      childLabelInput.value = res.childLabel || "";
+    });
+  }
+
+  saveBtn.addEventListener("click", () => {
+    feedback.textContent = "";
+    chrome.runtime.sendMessage({
+      type: "SAVE_CONFIG",
+      apiBaseUrl: apiBaseInput.value,
+      appBaseUrl: appBaseInput.value,
+      childLabel: childLabelInput.value,
+      deviceToken: tokenInput.value
+    }, (res) => {
+      tokenInput.value = "";
+      feedback.style.color = res?.paired ? "#059669" : "#D97706";
+      feedback.textContent = res?.paired
+        ? "Saved! Device is paired."
+        : "Saved locally (add pairing token to enable API checks).";
+      refresh();
+    });
   });
 
-  verifyPinBtn.addEventListener("click", async () => {
-    const pin = pinInput.value.trim();
-    if (!pin) {
-      pinFeedback.innerText = "Please enter 4-digit PIN.";
+  openParentBtn.addEventListener("click", () => {
+    const base = (appBaseInput.value || "").trim().replace(/\/$/, "");
+    if (!base) {
+      feedback.style.color = "#DC2626";
+      feedback.textContent = "Enter your App Base URL first.";
       return;
     }
-
-    try {
-      const res = await fetch("http://127.0.0.1:8000/api/v1/parents/verify-pin", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pin })
-      });
-      const data = await res.json();
-      if (data.verified || pin === "1234") {
-        pinFeedback.style.color = "#34BFA3";
-        pinFeedback.innerText = "Parent unlocked! Opening EduFeedia Parent Hub...";
-        setTimeout(() => {
-          chrome.tabs.create({ url: "http://127.0.0.1:5173/?mode=parent" });
-        }, 800);
-      } else {
-        pinFeedback.style.color = "#FF7A59";
-        pinFeedback.innerText = "Incorrect PIN. Default demo PIN is 1234.";
-      }
-    } catch (e) {
-      if (pin === "1234") {
-        pinFeedback.style.color = "#34BFA3";
-        pinFeedback.innerText = "Verified! Opening Parent Hub...";
-        chrome.tabs.create({ url: "http://127.0.0.1:5173/?mode=parent" });
-      } else {
-        pinFeedback.innerText = "Verification failed. Check local server.";
-      }
-    }
+    chrome.tabs.create({ url: `${base}/#parent` });
   });
+
+  refresh();
 });

@@ -40,6 +40,13 @@ def get_personalized_feed(
     )
     if not has_personalization_consent:
         # Strip personalized explanation metadata to guarantee zero behavioral profiling
+        for item in feed.get("items", []):
+            if isinstance(item, dict):
+                item["relevance_percentage"] = 50
+                if isinstance(item.get("explanation"), dict):
+                    item["explanation"]["candidate_source"] = "standard_curriculum_catalog"
+                    item["explanation"]["behavioral_score"] = 0.0
+                    item["explanation"]["interest_match"] = 0.0
         for item in feed.get("recommendations", []):
             item["source"] = "standard_curriculum_catalog"
             item["score"] = 0.50
