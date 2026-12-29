@@ -48,7 +48,9 @@ SAFE_PLACEHOLDERS = {
     "postgresql://ci_user:ci_pass@localhost:5432",
     "postgresql://prod_user:prod_pass@rds-postgres:5432",
     "ci_user:ci_pass",
-    "prod_user:prod_pass"
+    "prod_user:prod_pass",
+    "replace-with-output-of-python-secrets-token-urlsafe-48",
+    "_EPHEMERAL_DEV_SECRET"
 }
 
 

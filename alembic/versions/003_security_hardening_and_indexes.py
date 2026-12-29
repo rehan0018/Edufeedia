@@ -1,6 +1,6 @@
 """security_hardening_and_indexes
 
-Revision ID: 003_security_hardening_and_indexes
+Revision ID: 003_security_hardening
 Revises: 002_complete_production_schema
 Create Date: 2026-12-21 19:15:00.000000
 
@@ -15,7 +15,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = "003_security_hardening_and_indexes"
+revision: str = "003_security_hardening"
 down_revision: Union[str, None] = "002_complete_production_schema"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

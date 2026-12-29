@@ -1,7 +1,7 @@
 """Add idempotency_key and unique index on quiz_attempts (DB-5 / HP4)
 
 Revision ID: 004_quiz_attempt_idempotency
-Revises: 003_security_hardening_and_indexes
+Revises: 003_security_hardening
 Create Date: 2026-12-29 12:00:00.000000
 """
 from typing import Sequence, Union
@@ -9,7 +9,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision: str = "004_quiz_attempt_idempotency"
-down_revision: Union[str, None] = "003_security_hardening_and_indexes"
+down_revision: Union[str, None] = "003_security_hardening"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

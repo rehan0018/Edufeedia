@@ -110,7 +110,7 @@ jobs:
           SMTP_PASSWORD: ci_smtp_password
         run: |
           PYTHONPATH=.:backend python -c "from app.config import Settings; s = Settings(); print('Production Settings Boot Verification PASSED')"
-          python -c "import os; os.environ['ENVIRONMENT']='production'; os.environ['SECRET_KEY']='change-in-production'; from app.config import Settings; import sys;
+          PYTHONPATH=.:backend python -c "import os; os.environ['ENVIRONMENT']='production'; os.environ['SECRET_KEY']='change-in-production'; from app.config import Settings; import sys;
           try:
               Settings(); sys.exit(1)
           except ValueError:
