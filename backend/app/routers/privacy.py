@@ -166,15 +166,15 @@ def request_parent_verification(
             detail="Cross-school student consent request forbidden."
         )
 
-    # Rate limiting OTP requests via Redis: Max 5 attempts per 15 mins
+    # Atomic Redis rate limit: max 5 OTP requests per 15 mins (eliminates HP20 read-then-write race)
     rate_key = f"otp_rate_limit:{parent_email_to_use}"
-    request_count = redis_client.get(rate_key)
-    if request_count and int(request_count) >= 5:
+    request_count = redis_client.incrby(rate_key, 1, ttl_seconds=900)
+    if request_count > 5:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many verification requests. Please wait 15 minutes before requesting a new OTP."
+            detail="Too many verification requests. Please wait 15 minutes before requesting a new OTP.",
+            headers={"Retry-After": "900"},
         )
-    redis_client.setex(rate_key, 900, str(int(request_count or 0) + 1))
 
     # Check/establish relationship in parent_student_links
     parent = db.query(User).filter(User.email == parent_email_to_use, User.role == "parent").first()
@@ -305,14 +305,6 @@ def verify_parent_otp(
     redis_key = f"guardian_otp:{parent_email_to_use}:{student.id}"
     attempts_key = f"guardian_otp_attempts:{parent_email_to_use}:{student.id}"
 
-    attempts = int(redis_client.get(attempts_key) or 0)
-    if attempts >= 5:
-        redis_client.delete(redis_key)
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Maximum OTP verification attempts exceeded. Verification code invalidated. Please request a new OTP."
-        )
-
     stored_hash = redis_client.get(redis_key)
     candidate_hash = hmac.new(settings.SECRET_KEY.encode("utf-8"), req.otp_code.strip().encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -324,10 +316,18 @@ def verify_parent_otp(
             is_valid = True
 
     if not is_valid:
-        redis_client.setex(attempts_key, 600, str(attempts + 1))
+        # Atomically count every failed attempt before comparing against cap (eliminates HP20 race)
+        new_attempts = redis_client.incrby(attempts_key, 1, ttl_seconds=600)
+        if new_attempts >= 5:
+            redis_client.delete(redis_key)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Maximum OTP verification attempts exceeded. Verification code invalidated. Please request a new OTP.",
+                headers={"Retry-After": "600"},
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid or expired parental verification OTP. Attempt {attempts + 1} of 5."
+            detail=f"Invalid or expired parental verification OTP. Attempt {new_attempts} of 5."
         )
 
     # Invalidate attempt tracking and single-use OTP

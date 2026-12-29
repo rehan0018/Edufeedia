@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
@@ -40,6 +41,7 @@ class RedisClient:
     _redis = None
     # Stores key -> (value, expires_at_monotonic_or_None)
     _local_store: Dict[str, Tuple[str, Optional[float]]] = {}
+    _local_lock = threading.Lock()
 
     @classmethod
     def get_client(cls):
@@ -148,11 +150,12 @@ class RedisClient:
                 if self._is_strict_env():
                     raise RuntimeError(f"Redis operation failed: {e}")
         self._ensure_fallback_allowed("set_nx")
-        self._purge_if_expired(key)
-        if key in self._local_store:
-            return False
-        self._local_set(key, value, ex=ex)
-        return True
+        with self._local_lock:
+            self._purge_if_expired(key)
+            if key in self._local_store:
+                return False
+            self._local_set(key, value, ex=ex)
+            return True
 
     def get_json(self, key: str) -> Optional[Any]:
         """Cache-aside JSON read helper with hit/miss telemetry."""
@@ -256,15 +259,16 @@ class RedisClient:
                 if self._is_strict_env():
                     raise RuntimeError(f"Redis operation failed: {e}")
         self._ensure_fallback_allowed("incrby")
-        existing_raw = self._local_get(key)
-        existing_exp = self._local_store[key][1] if key in self._local_store else None
-        val = int(existing_raw or 0) + amount
-        if existing_exp is None and ttl_seconds:
-            exp = time.monotonic() + ttl_seconds
-        else:
-            exp = existing_exp
-        self._local_store[key] = (str(val), exp)
-        return val
+        with self._local_lock:
+            existing_raw = self._local_get(key)
+            existing_exp = self._local_store[key][1] if key in self._local_store else None
+            val = int(existing_raw or 0) + amount
+            if existing_exp is None and ttl_seconds:
+                exp = time.monotonic() + ttl_seconds
+            else:
+                exp = existing_exp
+            self._local_store[key] = (str(val), exp)
+            return val
 
     def decrby(self, key: str, amount: int) -> int:
         self._connect_if_needed()
