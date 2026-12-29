@@ -17,6 +17,7 @@ from app.models.models import (
     ParentalScreenTimePolicy, UserBadge, ChildProfile, ContentReport,
     PendingGuardianInvitation, ConsentRecord,
 )
+from app.core.audit_logger import AuditLogger
 from app.core.consent_service import ConsentService
 from app.core.age_policy import ProcessingPurpose
 from app.core.security import get_current_user, RoleChecker, get_password_hash
@@ -389,6 +390,17 @@ def verify_parent_otp(
     # Invalidate OTP from Redis immediately
     redis_client.delete(redis_key)
 
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="PARENTAL_CONSENT_GRANTED",
+        resource_type="parental_consent_log",
+        resource_id=log_entry.id,
+        school_id=student.school_id,
+        status="SUCCESS",
+        reason=f"Verified guardian OTP consent granted for student {student.id}.",
+    )
+
     return {
         "status": "verified",
         "consent_log_id": log_entry.id,
@@ -461,6 +473,17 @@ def revoke_parental_consent(
     db.commit()
     db.refresh(log_entry)
 
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="PARENTAL_CONSENT_REVOKED",
+        resource_type="parental_consent_log",
+        resource_id=log_entry.id,
+        school_id=student.school_id,
+        status="SUCCESS",
+        reason=f"Parental consent revoked for student {student.id}.",
+    )
+
     return {
         "status": "revoked",
         "consent_log_id": log_entry.id,
@@ -483,6 +506,17 @@ def export_student_data(
     quiz_attempts = db.query(QuizAttempt).filter(QuizAttempt.student_user_id == current_user.id).all()
     progress_logs = db.query(StudentProgress).filter(StudentProgress.student_user_id == current_user.id).all()
     spaced_schedules = db.query(SpacedRepetitionSchedule).filter(SpacedRepetitionSchedule.student_user_id == current_user.id).all()
+
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="USER_DATA_EXPORTED",
+        resource_type="user_export",
+        resource_id=current_user.id,
+        school_id=current_user.school_id,
+        status="SUCCESS",
+        reason="GDPR-K / DPDP self-service JSON data export.",
+    )
 
     return {
         "export_metadata": {

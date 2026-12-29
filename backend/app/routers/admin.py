@@ -501,6 +501,16 @@ def export_database_records_to_excel(
         raise HTTPException(status_code=403, detail="School admin account is not assigned to a school tenant.")
     school_id = current_user.school_id if current_user.role == "school_admin" else None
     excel_stream = export_database_to_excel_bytes(db, school_id=school_id)
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="ADMIN_EXCEL_EXPORTED",
+        resource_type="school_export",
+        resource_id=school_id or "platform",
+        school_id=school_id,
+        status="SUCCESS",
+        reason="Administrator exported tenant-scoped Excel workbook.",
+    )
     return StreamingResponse(
         excel_stream,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -523,6 +533,16 @@ def export_students_json(
         .offset(offset)
         .limit(limit)
         .all()
+    )
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="ADMIN_STUDENTS_EXPORTED",
+        resource_type="school_export",
+        resource_id=current_user.school_id or "platform",
+        school_id=current_user.school_id,
+        status="SUCCESS",
+        reason=f"Exported {len(profiles)} student roster records.",
     )
     return [
         {
@@ -557,6 +577,16 @@ def export_learning_metrics_json(
         .offset(offset)
         .limit(limit)
         .all()
+    )
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="ADMIN_LEARNING_EXPORTED",
+        resource_type="school_export",
+        resource_id=current_user.school_id or "platform",
+        school_id=current_user.school_id,
+        status="SUCCESS",
+        reason=f"Exported {len(attempts)} learning metric records.",
     )
     return [
         {

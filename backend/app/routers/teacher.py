@@ -14,6 +14,7 @@ from app.schemas.schemas import (
     QuizCreateRequest, QuizOut, ClassAssignmentCreate, ClassAssignmentOut,
     ContentReportOut, ContentReportReview, TeacherInterventionItem, TeacherInterventionsResponse
 )
+from app.core.audit_logger import AuditLogger
 from app.core.security import RoleChecker
 from app.core.access_policy import AccessPolicy
 
@@ -459,6 +460,17 @@ def moderate_report(
     report.reviewed_at = datetime.datetime.now(datetime.timezone.utc)
     db.commit()
     db.refresh(report)
+
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="CONTENT_REPORT_MODERATED",
+        resource_type="content_report",
+        resource_id=report.id,
+        school_id=current_user.school_id,
+        status="SUCCESS",
+        reason=f"Status: {review.status}. Action: {review.action_taken or 'None'}",
+    )
 
     return ContentReportOut(
         id=report.id,
