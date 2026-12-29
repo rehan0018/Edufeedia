@@ -313,6 +313,12 @@ def test_httponly_cookie_flags_and_csrf_origin_guard():
     _clear_refresh_cookie(clear_resp)
     assert "max-age=0" in clear_resp.headers.get("set-cookie", "").lower()
 
+    # Missing Origin on cookie-authenticated request MUST be rejected with 403
+    no_origin_req = _make_request(headers={})
+    with pytest.raises(HTTPException) as exc_missing:
+        _verify_cookie_csrf_origin(no_origin_req)
+    assert exc_missing.value.status_code == 403
+
     # Cross-origin cookie request is rejected with 403
     evil_req = _make_request(headers={"Origin": "https://evil.example.com"})
     with pytest.raises(HTTPException) as exc:

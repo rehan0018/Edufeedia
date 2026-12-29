@@ -70,12 +70,16 @@ def _clear_refresh_cookie(response: Response) -> None:
 
 
 def _verify_cookie_csrf_origin(request: Request) -> None:
-    """Defends cookie-authenticated refresh/logout calls against cross-origin CSRF."""
-    origin = request.headers.get("Origin")
-    if origin and origin not in settings.ALLOWED_ORIGINS:
+    """
+    Defends cookie-authenticated refresh calls against cross-origin CSRF.
+    Strictly rejects BOTH missing and mismatched Origin headers (fail closed).
+    Note: SameSite=Lax protects only while SPA and API share a single site (e.g. one nginx origin).
+    """
+    origin = (request.headers.get("Origin") or "").strip()
+    if not origin or origin not in settings.ALLOWED_ORIGINS:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Cross-origin cookie request rejected.",
+            detail="Missing or disallowed Origin header on cookie-authenticated request.",
         )
 
 

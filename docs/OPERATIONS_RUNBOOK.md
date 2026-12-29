@@ -38,5 +38,6 @@
 
 ## 6. Auth Token & Cookie Model
 - Access JWT (15m TTL) is kept strictly in browser memory — never persisted in `localStorage`.
-- Rotating refresh JWT (7d TTL) is set in an `HttpOnly`, `SameSite=Lax`, `Secure` (prod/staging) cookie scoped to `/api/v1/auth` with `Origin` CSRF validation.
+- Rotating refresh JWT (7d TTL) is set in an `HttpOnly`, `SameSite=Lax`, `Secure` (prod/staging) cookie scoped to `/api/v1/auth` with strict `Origin` CSRF validation (missing or disallowed `Origin` returns `403`).
+- **Deployment requirement:** `SameSite=Lax` relies on the frontend SPA and `/api/v1/` sharing the **same site** (e.g. behind the single nginx origin in `docker-compose.yml`).
 - Mobile/CLI API clients may continue passing `refresh_token` in JSON body and `Authorization: Bearer <access>`.
