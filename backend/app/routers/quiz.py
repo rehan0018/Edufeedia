@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing import Dict, Any, List, Optional, Union
 import datetime
@@ -7,6 +8,7 @@ import datetime
 from app.database import get_db
 from app.models.models import User, Quiz, Question, QuizAttempt, StudentProfile, SpacedRepetitionSchedule, ContentItem
 from app.schemas.schemas import QuizOut, QuizTeacherOut, QuizSubmit, QuizAttemptOut
+from app.core.idempotency import validate_idempotency_key
 from app.core.security import get_current_user, RoleChecker
 from app.core.access_policy import require_learning_access, AccessPolicy
 from app.core.algorithms import calculate_sm2
@@ -46,9 +48,12 @@ def get_quiz(
 @router.post("/submit", response_model=Dict[str, Any])
 def submit_quiz(
     submission: QuizSubmit,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     current_user: User = Depends(RoleChecker(["student"])),
     db: Session = Depends(get_db)
 ):
+    idem_key = validate_idempotency_key(idempotency_key)
+
     quiz = db.query(Quiz).filter(Quiz.id == submission.quiz_id).first()
     if not quiz:
         raise HTTPException(status_code=404, detail="Quiz not found")
@@ -62,6 +67,36 @@ def submit_quiz(
     questions = {q.id: q for q in quiz.questions}
     if not questions:
         raise HTTPException(status_code=400, detail="Quiz has no questions")
+
+    # Authoritative DB-backed idempotency check (safe even when Redis falls back to process memory)
+    if idem_key:
+        existing_attempt = db.query(QuizAttempt).filter(
+            QuizAttempt.student_user_id == current_user.id,
+            QuizAttempt.quiz_id == quiz.id,
+            QuizAttempt.idempotency_key == idem_key,
+        ).first()
+        if existing_attempt:
+            replay_results = []
+            for ans in submission.answers:
+                question = questions.get(ans.question_id)
+                if not question:
+                    continue
+                is_correct = question.correct_answer.strip().lower() == ans.selected_answer.strip().lower()
+                replay_results.append({
+                    "question_id": question.id,
+                    "selected_answer": ans.selected_answer,
+                    "correct_answer": question.correct_answer,
+                    "is_correct": is_correct,
+                    "explanation": question.explanation,
+                })
+            return {
+                "score": existing_attempt.score,
+                "max_score": existing_attempt.max_score,
+                "accuracy_percentage": float(existing_attempt.accuracy_percentage),
+                "xp_gained": int(existing_attempt.xp_awarded or 0),
+                "results": replay_results,
+                "idempotent_replay": True,
+            }
         
     correct_count = 0
     total_questions = len(questions)
@@ -115,11 +150,12 @@ def submit_quiz(
             if profile:
                 profile.xp_score += xp_gained
 
-    # Store attempt
+    # Store attempt (unique index enforces idempotency key even under parallel retries)
     attempt = QuizAttempt(
         student_user_id=current_user.id,
         quiz_id=quiz.id,
         attempt_number=attempt_number,
+        idempotency_key=idem_key,
         score=correct_count,
         max_score=total_questions,
         accuracy_percentage=accuracy,
@@ -196,8 +232,23 @@ def submit_quiz(
         try:
             db.commit()
             break
-        except Exception:
+        except IntegrityError:
             db.rollback()
+            if idem_key:
+                winner = db.query(QuizAttempt).filter(
+                    QuizAttempt.student_user_id == current_user.id,
+                    QuizAttempt.quiz_id == quiz.id,
+                    QuizAttempt.idempotency_key == idem_key,
+                ).first()
+                if winner:
+                    return {
+                        "score": winner.score,
+                        "max_score": winner.max_score,
+                        "accuracy_percentage": float(winner.accuracy_percentage),
+                        "xp_gained": int(winner.xp_awarded or 0),
+                        "results": results,
+                        "idempotent_replay": True,
+                    }
             max_att = db.query(func.max(QuizAttempt.attempt_number)).filter(
                 QuizAttempt.student_user_id == current_user.id,
                 QuizAttempt.quiz_id == quiz.id
@@ -206,12 +257,18 @@ def submit_quiz(
                 student_user_id=current_user.id,
                 quiz_id=quiz.id,
                 attempt_number=max_att + 1,
+                idempotency_key=idem_key,
                 score=correct_count,
                 max_score=total_questions,
                 accuracy_percentage=accuracy,
                 xp_awarded=0
             )
             db.add(attempt)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent quiz submission conflict. Please retry.",
+        )
 
     return {
         "score": correct_count,

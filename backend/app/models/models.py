@@ -262,12 +262,14 @@ class QuizAttempt(Base):
     __tablename__ = "quiz_attempts"
     __table_args__ = (
         UniqueConstraint("student_user_id", "quiz_id", "attempt_number", name="uq_student_quiz_attempt"),
+        UniqueConstraint("student_user_id", "quiz_id", "idempotency_key", name="uq_student_quiz_idempotency"),
         CheckConstraint("score >= 0 AND max_score > 0 AND accuracy_percentage >= 0 AND accuracy_percentage <= 100", name="ck_quiz_attempt_scores"),
     )
     id = Column(String, primary_key=True, default=generate_uuid)
     student_user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     quiz_id = Column(String, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False, index=True)
     attempt_number = Column(Integer, default=1, index=True)
+    idempotency_key = Column(String(128), nullable=True)
     score = Column(Integer, nullable=False)
     max_score = Column(Integer, nullable=False)
     accuracy_percentage = Column(Numeric(5, 2), nullable=False)
