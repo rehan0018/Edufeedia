@@ -156,9 +156,9 @@ def get_all_database_records(
         "flashcards": flashcards_list
     }
 
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr
-from app.core.excel_exporter import sync_database_to_excel
+from app.core.excel_exporter import export_database_to_excel_bytes
 from app.core.security import get_current_user, RoleChecker
 from app.core.redis_client import redis_client
 from app.core.email_service import email_service
@@ -500,11 +500,11 @@ def export_database_records_to_excel(
     if current_user.role == "school_admin" and not current_user.school_id:
         raise HTTPException(status_code=403, detail="School admin account is not assigned to a school tenant.")
     school_id = current_user.school_id if current_user.role == "school_admin" else None
-    file_path = sync_database_to_excel(db, school_id=school_id)
-    return FileResponse(
-        path=file_path,
-        filename="edufeedia_database_records.xlsx",
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    excel_stream = export_database_to_excel_bytes(db, school_id=school_id)
+    return StreamingResponse(
+        excel_stream,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="edufeedia_database_records.xlsx"'},
     )
 
 @router.get("/exports/students", response_model=List[Dict[str, Any]])
