@@ -329,16 +329,41 @@ def readiness_check():
 
     try:
         redis_client.setex("readiness_heartbeat", 10, "1")
-        redis_status = "connected" if redis_client.get("readiness_heartbeat") == "1" else "degraded"
+        redis_status = "connected" if redis_client.get("readiness_heartbeat") == "1" else "disconnected"
+        if redis_status != "connected":
+            errors.append("Redis heartbeat failed")
     except Exception as e:
         redis_status = "disconnected"
         logger.error(f"[READINESS CHECK] Redis connection failed: {e}", exc_info=True)
         errors.append("Redis cache unavailable")
 
+    migration_status = "skipped"
+    if db_status == "connected" and settings.ENVIRONMENT == "production":
+        try:
+            from pathlib import Path
+            from alembic.config import Config
+            from alembic.script import ScriptDirectory
+            repo_root = Path(__file__).resolve().parent.parent.parent
+            alembic_cfg = Config(str(repo_root / "alembic.ini"))
+            script_dir = ScriptDirectory.from_config(alembic_cfg)
+            expected_head = script_dir.get_current_head()
+            with engine.connect() as conn:
+                current_rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            if expected_head and current_rev == expected_head:
+                migration_status = "head"
+            else:
+                migration_status = "outdated"
+                errors.append("Database migration head mismatch")
+        except Exception as e:
+            migration_status = "unknown"
+            logger.error(f"[READINESS CHECK] Alembic version probe failed: {e}", exc_info=True)
+            errors.append("Database migration check failed")
+
     is_ready = (
         db_status == "connected"
-        and redis_status in ("connected", "degraded")
+        and redis_status == "connected"
         and pgvector_status != "missing"
+        and migration_status not in ("outdated", "unknown")
     )
     return JSONResponse(
         status_code=200 if is_ready else 503,
@@ -348,6 +373,7 @@ def readiness_check():
             "database": db_status,
             "redis": redis_status,
             "pgvector": pgvector_status,
+            "migrations": migration_status,
             "service": settings.PROJECT_NAME,
             "errors": errors if errors else None,
         },
