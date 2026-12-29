@@ -215,16 +215,20 @@ jobs:
         run: |
           KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
           PG=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
+          RD=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
           echo "::add-mask::$KEY"
           echo "::add-mask::$PG"
+          echo "::add-mask::$RD"
           echo "secret_key=$KEY" >> "$GITHUB_OUTPUT"
           echo "pg_pass=$PG" >> "$GITHUB_OUTPUT"
+          echo "redis_pass=$RD" >> "$GITHUB_OUTPUT"
 
       - name: Launch Docker Stack
         env:
           ENVIRONMENT: staging
           SECRET_KEY: ${{ steps.stackenv.outputs.secret_key }}
           POSTGRES_PASSWORD: ${{ steps.stackenv.outputs.pg_pass }}
+          REDIS_PASSWORD: ${{ steps.stackenv.outputs.redis_pass }}
           ALLOWED_ORIGINS: http://localhost:3000
           PUBLIC_BASE_URL: http://localhost:3000
         run: |
