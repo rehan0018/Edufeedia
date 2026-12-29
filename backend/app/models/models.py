@@ -660,6 +660,18 @@ class AuditEvent(Base):
     school = relationship("School", foreign_keys=[school_id])
 
 
+class AuditChainHead(Base):
+    """
+    Single-row head table (id=1) locking cryptographic audit sequence allocation
+    across multiple workers via SELECT ... FOR UPDATE on PostgreSQL (SCALE-4 / HP21).
+    """
+    __tablename__ = "audit_chain_head"
+    id = Column(Integer, primary_key=True, default=1)
+    last_sequence_number = Column(BigInteger, nullable=False, default=0)
+    last_event_hash = Column(String, nullable=False, default="0" * 64)
+    updated_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+
+
 class ConsentRecord(Base):
     """
     Enforceable database consent registry tracking verified guardian and statutory consent decisions

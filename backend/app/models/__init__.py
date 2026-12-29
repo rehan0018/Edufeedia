@@ -29,6 +29,7 @@ from app.models.models import (
     PrerequisiteEdge,
     MisconceptionLog,
     AuditEvent,
+    AuditChainHead,
     ConsentRecord,
     AIUsageEvent,
     ParentalScreenTimePolicy,
