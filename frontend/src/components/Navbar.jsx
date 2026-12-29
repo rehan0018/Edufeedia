@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Compass, Sparkles, BookOpen, Brain, Trophy, LogOut, Flame, Zap,
   ShieldCheck, Sun, Moon, Lock, Star, Heart, ArrowLeft,
@@ -20,6 +20,16 @@ export default function Navbar({
   lang = 'en'
 }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Close mobile navigation drawer on Escape key
+  useEffect(() => {
+    if (!mobileMenuOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
   const isStudent = user?.role === 'student';
   const isAdmin = user?.role === 'school_admin' || user?.role === 'admin' || user?.role === 'super_admin';
   const isTeacher = user?.role === 'teacher' || user?.role === 'school_admin';
@@ -31,14 +41,17 @@ export default function Navbar({
   // If in Kids Mode (0–10 years): Render child-safe cartoon header
   if (experienceMode === 'kids') {
     return (
-      <header style={{
+      <header className="app-header kids-header" style={{
         position: 'sticky',
         top: 0,
         zIndex: 100,
         display: 'flex',
+        flexWrap: 'wrap',
         alignItems: 'center',
         justifyContent: 'space-between',
-        padding: '12px 24px',
+        gap: '10px',
+        maxWidth: '100%',
+        padding: '12px 16px',
         background: '#FFFFFF',
         borderBottom: '3px solid #EAF3FF',
         boxShadow: '0 4px 16px rgba(37, 99, 235, 0.08)'
@@ -91,7 +104,7 @@ export default function Navbar({
         </div>
 
         {/* Right: Curiosity Stars + Parent Exit Gate */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+        <div className="nav-actions-group" style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px', minWidth: 0 }}>
           {/* Star Counter */}
           <div style={{
             display: 'flex',
@@ -148,14 +161,17 @@ export default function Navbar({
 
   // Standard Header for Student, Parent & Teacher modes
   return (
-    <header style={{
+    <header className="app-header" style={{
       position: 'sticky',
       top: 0,
       zIndex: 100,
       display: 'flex',
+      flexWrap: 'wrap',
       alignItems: 'center',
       justifyContent: 'space-between',
-      padding: '12px 28px',
+      gap: '10px 16px',
+      maxWidth: '100%',
+      padding: '10px 20px',
       background: 'var(--bg-card)',
       backdropFilter: 'blur(16px)',
       borderBottom: '1px solid var(--border-subtle)',
@@ -163,7 +179,7 @@ export default function Navbar({
       transition: 'background var(--transition-smooth), border-color var(--transition-smooth)'
     }}>
       {/* Brand Logo & Mode Switcher */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '20px' }}>
+      <div className="nav-brand-group" style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '12px', minWidth: 0 }}>
         <div
           style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}
           onClick={() => {
@@ -201,8 +217,10 @@ export default function Navbar({
         </div>
 
         {/* Unified Experience Selector (Kids 👶 | Student 🧑‍🎓 | Parent 👨‍👩‍👧) */}
-        <div style={{
+        <div className="experience-switcher" style={{
           display: 'flex',
+          flexWrap: 'wrap',
+          maxWidth: '100%',
           background: 'var(--bg-soft-blue)',
           padding: '4px',
           borderRadius: 'var(--radius-full)',
@@ -414,9 +432,9 @@ export default function Navbar({
       )}
 
       {/* User Info, Gamification Badges, Theme Toggle, Mobile Hamburger & Logout */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+      <div className="nav-actions-group" style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px', minWidth: 0 }}>
         {experienceMode === 'student' && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div className="header-xp-pills" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             {/* Dynamic Streak */}
             <div style={{
               display: 'flex',
@@ -571,18 +589,64 @@ export default function Navbar({
               >
                 <Zap size={16} /> Mastery
               </button>
+              <button
+                className={`btn ${currentTab === 'flashcards' ? 'btn-primary' : 'btn-outline'}`}
+                onClick={() => { setTab('flashcards'); setMobileMenuOpen(false); }}
+                style={{ justifyContent: 'flex-start', padding: '10px 14px' }}
+              >
+                <Layers size={16} /> {t('nav.flashcards', lang)}
+              </button>
             </>
           )}
 
           {experienceMode === 'teacher' && (
+            <>
+              <button
+                className="btn btn-primary"
+                onClick={() => { setTab('teacher'); setMobileMenuOpen(false); }}
+                style={{ justifyContent: 'flex-start', padding: '10px 14px' }}
+              >
+                <BookOpen size={16} /> Class Analytics & Moderation
+              </button>
+              {isAdmin && (
+                <button
+                  className={`btn ${currentTab === 'admin' ? 'btn-primary' : 'btn-outline'}`}
+                  onClick={() => { setTab('admin'); setMobileMenuOpen(false); }}
+                  style={{ justifyContent: 'flex-start', padding: '10px 14px' }}
+                >
+                  <Building2 size={16} /> {t('nav.admin', lang)}
+                </button>
+              )}
+            </>
+          )}
+
+          {experienceMode === 'parent' && (
             <button
-              className="btn btn-primary"
-              onClick={() => { setTab('teacher'); setMobileMenuOpen(false); }}
+              className={`btn ${currentTab === 'parent' ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => { setTab('parent'); setMobileMenuOpen(false); }}
               style={{ justifyContent: 'flex-start', padding: '10px 14px' }}
             >
-              <BookOpen size={16} /> Class Analytics & Moderation
+              <Users size={16} /> {t('nav.parent', lang)}
             </button>
           )}
+
+          {experienceMode === 'admin' && isAdmin && (
+            <button
+              className={`btn ${currentTab === 'admin' ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => { setTab('admin'); setMobileMenuOpen(false); }}
+              style={{ justifyContent: 'flex-start', padding: '10px 14px' }}
+            >
+              <Building2 size={16} /> {t('nav.admin', lang)}
+            </button>
+          )}
+
+          <button
+            className={`btn ${currentTab === 'privacy' ? 'btn-primary' : 'btn-outline'}`}
+            onClick={() => { setTab('privacy'); setMobileMenuOpen(false); }}
+            style={{ justifyContent: 'flex-start', padding: '10px 14px' }}
+          >
+            <ShieldCheck size={16} /> {t('nav.privacy', lang)}
+          </button>
         </div>
       )}
     </header>
