@@ -297,9 +297,10 @@ export const reportContent = async (contentItemId, reason, details = '') =>
 // 4. Quizzes
 export const fetchQuizForContent = async (contentItemId) => apiFetch(`/quizzes/content/${contentItemId}`);
 
-export const submitQuizAttempt = async (quizId, answers) =>
+export const submitQuizAttempt = async (quizId, answers, idempotencyKey = makeIdempotencyKey()) =>
   apiFetch('/quizzes/submit', {
     method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify({
       quiz_id: quizId,
       answers: answers.map((a) => ({ question_id: a.question_id, selected_answer: a.selected_answer })),
@@ -379,14 +380,14 @@ export const sendStudentHeartbeat = async (contentItemId = null, activityType = 
   });
 
 // 8. Explore Catalog
-export const fetchExploreCatalog = async (params = {}) => {
+export const fetchExploreCatalog = async (params = {}, fetchOptions = {}) => {
   const queryParams = new URLSearchParams();
   if (params.query) queryParams.append('query', params.query);
   if (params.subject && params.subject !== 'All') queryParams.append('subject', params.subject);
   if (params.grade_level) queryParams.append('grade_level', params.grade_level);
   if (params.content_type) queryParams.append('content_type', params.content_type);
   const suffix = queryParams.toString() ? `?${queryParams.toString()}` : '';
-  return apiFetch(`/content/explore${suffix}`);
+  return apiFetch(`/content/explore${suffix}`, fetchOptions);
 };
 
 // 9. Teacher, Ingestion & Moderation (D5, D10)

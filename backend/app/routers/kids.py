@@ -366,7 +366,8 @@ def kids_safe_search(
             "items": [],
         }
 
-    search_term = f"%{q}%"
+    escaped_q = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    search_term = f"%{escaped_q}%"
     query = db.query(ContentItem).filter(
         ContentItem.is_approved == True,
         ContentItem.safety_score >= min_safety,
@@ -375,10 +376,10 @@ def kids_safe_search(
         ContentItem.age_min <= age,
         ContentItem.age_max >= age,
         (
-            ContentItem.title.ilike(search_term)
-            | ContentItem.topic.ilike(search_term)
-            | ContentItem.subject.ilike(search_term)
-            | ContentItem.content_category.ilike(search_term)
+            ContentItem.title.ilike(search_term, escape="\\")
+            | ContentItem.topic.ilike(search_term, escape="\\")
+            | ContentItem.subject.ilike(search_term, escape="\\")
+            | ContentItem.content_category.ilike(search_term, escape="\\")
         ),
     )
 

@@ -14,22 +14,35 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
   const [selectedGrade, setSelectedGrade] = useState('');
   const [error, setError] = useState('');
   const latestRequestIdRef = useRef(0);
+  const abortRef = useRef(null);
 
-  const fetchItems = async (isManual = false) => {
+  const fetchItems = async () => {
+    const trimmed = searchQuery.trim();
+    // Skip single-character full-text scans (allow empty string for full browse)
+    const effectiveQuery = trimmed.length === 1 ? '' : trimmed;
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     const requestId = ++latestRequestIdRef.current;
     setLoading(true);
     setError('');
 
     try {
-      const data = await fetchExploreCatalog({
-        query: searchQuery,
-        subject: selectedSubject,
-        grade_level: selectedGrade ? parseInt(selectedGrade) : undefined
-      });
+      const data = await fetchExploreCatalog(
+        {
+          query: effectiveQuery,
+          subject: selectedSubject,
+          grade_level: selectedGrade ? parseInt(selectedGrade) : undefined
+        },
+        { signal: controller.signal }
+      );
       if (requestId === latestRequestIdRef.current) {
         setCatalog(data);
       }
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       if (requestId === latestRequestIdRef.current) {
         setError(err.message || 'Unable to load catalog items from the learning server.');
       }
@@ -51,6 +64,7 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
     return () => {
       isCancelled = true;
       clearTimeout(timer);
+      abortRef.current?.abort();
     };
   }, [searchQuery, selectedSubject, selectedGrade]);
 

@@ -25,6 +25,11 @@ router = APIRouter(prefix="/content", tags=["content"])
 _MAX_SEMANTIC_CANDIDATES = 500
 
 
+def _escape_like(term: str) -> str:
+    """Escapes SQL LIKE wildcards so literal %, _, and \\ do not match everything."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @router.get("/explore", dependencies=[Depends(make_rate_limit("content_explore", 90, 60))])
 def explore_content(
     query: str = None,
@@ -51,15 +56,15 @@ def explore_content(
         q = TenantScope.content(db, current_user).filter(ContentItem.is_approved == True)
 
         if query:
-            search = f"%{query}%"
+            search = f"%{_escape_like(query)}%"
             q = q.filter(
-                (ContentItem.title.ilike(search)) |
-                (ContentItem.description.ilike(search)) |
-                (ContentItem.topic.ilike(search)) |
-                (ContentItem.subject.ilike(search))
+                (ContentItem.title.ilike(search, escape="\\")) |
+                (ContentItem.description.ilike(search, escape="\\")) |
+                (ContentItem.topic.ilike(search, escape="\\")) |
+                (ContentItem.subject.ilike(search, escape="\\"))
             )
         if subject:
-            q = q.filter(ContentItem.subject.ilike(f"%{subject}%"))
+            q = q.filter(ContentItem.subject.ilike(f"%{_escape_like(subject)}%", escape="\\"))
         if grade_level:
             q = q.filter(ContentItem.grade_level == grade_level)
         if board:
