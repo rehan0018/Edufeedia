@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from typing import List, Dict, Any, Optional
 import datetime
 
@@ -332,12 +332,22 @@ def get_leaderboard(
     Displays student rank, masked anonymous identifiers, XP, and level strictly within the user's school tenant.
     """
     if current_user.school_id:
-        profiles = db.query(StudentProfile).join(User, StudentProfile.user_id == User.id).filter(
-            User.school_id == current_user.school_id
-        ).order_by(StudentProfile.xp_score.desc()).all()
+        profiles = (
+            db.query(StudentProfile)
+            .join(User, StudentProfile.user_id == User.id)
+            .options(joinedload(StudentProfile.user), joinedload(StudentProfile.school_class))
+            .filter(User.school_id == current_user.school_id)
+            .order_by(StudentProfile.xp_score.desc())
+            .all()
+        )
     else:
         # Prevent leaking other unassigned students across schools
-        profiles = db.query(StudentProfile).filter(StudentProfile.user_id == current_user.id).all()
+        profiles = (
+            db.query(StudentProfile)
+            .options(joinedload(StudentProfile.user), joinedload(StudentProfile.school_class))
+            .filter(StudentProfile.user_id == current_user.id)
+            .all()
+        )
     
     leaderboard = []
     for rank, p in enumerate(profiles, start=1):
