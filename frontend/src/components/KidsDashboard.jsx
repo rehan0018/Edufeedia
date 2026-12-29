@@ -404,8 +404,26 @@ export default function KidsDashboard({ child, onOpenParentGate, onSwitchChild }
             </span>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '20px' }}>
-            {displayedItems.map((item) => (
+          {displayedItems.length === 0 ? (
+            <div className="kids-card" role="status" style={{ textAlign: 'center', padding: '40px 24px' }}>
+              <div style={{ fontSize: '2.6rem', marginBottom: '10px' }} aria-hidden="true">🔍</div>
+              <h4 style={{ fontSize: '1.2rem', fontWeight: 800, marginBottom: '6px' }}>
+                No adventures matched that search yet!
+              </h4>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.92rem', marginBottom: '16px' }}>
+                Try another fun word like "planets", "plants", or "money", or show all topics.
+              </p>
+              <button
+                type="button"
+                className="kids-btn-fun"
+                onClick={() => { setSearchResults(null); setSelectedCategory('all'); if (typeof setSearchQuery === 'function') setSearchQuery(''); }}
+              >
+                Show All Adventures
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))', gap: '20px' }}>
+              {displayedItems.map((item) => (
               <div key={item.id} className="kids-card" style={{ padding: '22px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
                   <span className="kids-pill-badge" style={{ background: 'rgba(37, 99, 235, 0.12)', color: '#2563EB' }}>
@@ -450,8 +468,9 @@ export default function KidsDashboard({ child, onOpenParentGate, onSwitchChild }
                   </button>
                 </div>
               </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Section 4: Star Badges & Curiosity Collection */}
