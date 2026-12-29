@@ -1,4 +1,4 @@
-import React, { useState, useEffect, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import Navbar from './components/Navbar';
 import AuthScreen from './components/AuthScreen';
 import ParentGateModal from './components/ParentGateModal';
@@ -36,6 +36,20 @@ const VALID_TABS = [
   'feed', 'explore', 'navigator', 'flashcards', 'tutor',
   'challenges', 'mastery', 'privacy', 'teacher', 'parent', 'admin',
 ];
+
+const TAB_TITLES = {
+  feed: "Today's Plan",
+  explore: 'Explore Catalog',
+  navigator: 'Learning Navigator',
+  flashcards: 'Flashcard Review',
+  tutor: 'AI Socratic Tutor',
+  challenges: 'Class Challenges',
+  mastery: 'Mastery Dashboard',
+  privacy: 'Privacy & Consent Center',
+  teacher: 'Teacher Dashboard',
+  parent: 'Parent Hub',
+  admin: 'Admin Console',
+};
 
 function ViewFallback() {
   return <div style={{ padding: '48px', textAlign: 'center', color: 'var(--text-secondary)' }}>Loading view...</div>;
@@ -97,6 +111,8 @@ export default function App() {
   const [quizLessonTarget, setQuizLessonTarget] = useState(null);
   const [tutorFocusTopic, setTutorFocusTopic] = useState("Newton's Laws");
   const [studentScreenTimeStatus, setStudentScreenTimeStatus] = useState(null);
+  const [routeAnnouncement, setRouteAnnouncement] = useState('');
+  const mainContentRef = useRef(null);
 
   const userLang = getPreferredLanguage(session.user);
 
@@ -127,6 +143,20 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('edufeedia_theme', theme);
   }, [theme]);
+
+  // Accessible screen title updates, polite live-region announcement, and focus shift on tab change
+  useEffect(() => {
+    if (!session.user) {
+      document.title = 'Sign In — Edufeedia';
+      return;
+    }
+    const label = experienceMode === 'kids' ? 'Kids Mode' : (TAB_TITLES[currentTab] || 'Learning Platform');
+    document.title = `${label} — Edufeedia`;
+    setRouteAnnouncement(`Navigated to ${label}`);
+    requestAnimationFrame(() => {
+      mainContentRef.current?.focus({ preventScroll: true });
+    });
+  }, [currentTab, experienceMode, session.user]);
 
   // Silently restore in-memory access token via HttpOnly refresh cookie on reload
   useEffect(() => {
@@ -346,7 +376,15 @@ export default function App() {
         }}
       />
 
-      <main style={{ position: 'relative', zIndex: 1, paddingBottom: '60px' }}>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {routeAnnouncement}
+      </div>
+
+      <main
+        ref={mainContentRef}
+        tabIndex={-1}
+        style={{ position: 'relative', zIndex: 1, paddingBottom: '60px', outline: 'none' }}
+      >
         <Suspense fallback={<ViewFallback />}>
           {currentTab === 'privacy' && (
             <PrivacyCenter user={session.user} lang={userLang} onAccountErased={handleLogout} />
