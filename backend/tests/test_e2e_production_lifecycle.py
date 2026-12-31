@@ -15,8 +15,9 @@ from app.database import SessionLocal
 from app.models.models import (
     School, User, StudentProfile, StudentProgress, QuizAttempt, Quiz, Question,
     ContentItem, SpacedRepetitionSchedule, ParentalConsentLog, SchoolClass,
-    teacher_classes, parent_student_links
+    teacher_classes, parent_student_links, ConsentRecord
 )
+from app.core.age_policy import ProcessingPurpose
 from app.core.security import get_password_hash
 from app.embeddings.embedder import embed_content
 
@@ -166,6 +167,7 @@ class TestE2EProductionLifecycle(unittest.TestCase):
             student = db.query(User).filter(User.email == cls.STUDENT_EMAIL).first()
             if student:
                 db.execute(parent_student_links.delete().where(parent_student_links.c.student_user_id == student.id))
+                db.query(ConsentRecord).filter(ConsentRecord.student_user_id == student.id).delete()
                 db.query(ParentalConsentLog).filter(ParentalConsentLog.student_user_id == student.id).delete()
                 db.query(QuizAttempt).filter(QuizAttempt.student_user_id == student.id).delete()
                 db.query(StudentProgress).filter(StudentProgress.student_user_id == student.id).delete()
@@ -240,6 +242,18 @@ class TestE2EProductionLifecycle(unittest.TestCase):
                 is_verified=True
             )
         )
+        # Create granular verified ConsentRecords for all student processing purposes
+        for purp in [ProcessingPurpose.AI_SOCRATIC_TUTOR, ProcessingPurpose.PERSONALIZED_RECOMMENDATIONS, ProcessingPurpose.FORMATIVE_PROGRESS_TRACKING, ProcessingPurpose.ANALYTICS_AGGREGATION]:
+            self.db.add(ConsentRecord(
+                student_user_id=student_id,
+                guardian_user_id=self.parent_user.id,
+                processing_purpose=purp.value,
+                consent_scope=purp.value,
+                status="ACTIVE",
+                verification_method="GUARDIAN_EMAIL_OTP",
+                policy_version="2026.2-DPDP"
+            ))
+
         consent_log = ParentalConsentLog(
             student_user_id=student_id,
             parent_user_id=self.parent_user.id,
@@ -397,13 +411,23 @@ class TestE2EProductionLifecycle(unittest.TestCase):
         self.assertIn("class_average_accuracy", class_analytics)
         self.assertGreaterEqual(class_analytics["total_students"], 1)
 
-        # 18. Submit Staged Educational URL for Ingestion
-        ingest_res = client.post("/api/v1/content/ingestion/submit", headers=teacher_headers, json={
-            "url": "https://www.youtube.com/watch?v=kKKM8Y-u7ds",
+        # 18. Submit Staged Educational URL for Ingestion (hermetic DNS + extractor mocks)
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        fake_yt = {
+            "success": True,
             "title": "Laws of Motion & Force Demonstration",
-            "description": "Educational physics demonstration on Newton's laws.",
-            "board": "CBSE"
-        })
+            "transcript": "Newton's first, second, and third laws explain force, inertia, mass, and acceleration for Class 10 CBSE Physics students."
+        }
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns), \
+             patch("app.ingestion.state_machine.YouTubeExtractor.extract_video_metadata", return_value=fake_yt):
+            ingest_res = client.post("/api/v1/content/ingestion/submit", headers=teacher_headers, json={
+                "url": "https://www.youtube.com/watch?v=kKKM8Y-u7ds",
+                "title": "Laws of Motion & Force Demonstration",
+                "description": "Educational physics demonstration on Newton's laws.",
+                "board": "CBSE"
+            })
         self.assertEqual(ingest_res.status_code, 201)
         staged_id = ingest_res.json()["content_item_id"]
 

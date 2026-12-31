@@ -28,14 +28,14 @@ class TestAIModelGateway(unittest.TestCase):
         self.assertNotIn("reveal system prompt", sanitized.lower())
         self.assertIn("[redacted curriculum inquiry]", sanitized)
 
-    @patch("urllib.request.urlopen")
-    def test_openai_provider_success(self, mock_urlopen):
+    @patch("app.ai.llm_client.httpx.Client")
+    def test_openai_provider_success(self, mock_client_cls):
         """Verify OpenAI API produces structured JSON Socratic response when key is present."""
         self.client.provider = "openai"
         self.client.openai_key = "sk-test-mock-key-12345"
 
         mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps({
+        mock_resp.json.return_value = {
             "choices": [{
                 "message": {
                     "content": json.dumps({
@@ -45,8 +45,9 @@ class TestAIModelGateway(unittest.TestCase):
                     })
                 }
             }]
-        }).encode("utf-8")
-        mock_urlopen.return_value.__enter__.return_value = mock_resp
+        }
+        mock_resp.raise_for_status.return_value = None
+        mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
 
         res = self.client.generate_socratic_response(
             question="what is computer network",
@@ -62,8 +63,8 @@ class TestAIModelGateway(unittest.TestCase):
         self.assertTrue(res["is_safe"])
         self.assertEqual(res["safety_verdict"], "ALLOW")
 
-    @patch("urllib.request.urlopen")
-    def test_openai_timeout_falls_back_to_gemini(self, mock_urlopen):
+    @patch("app.ai.llm_client.httpx.Client")
+    def test_openai_timeout_falls_back_to_gemini(self, mock_client_cls):
         """Verify that when OpenAI times out, the gateway seamlessly falls over to Gemini."""
         self.client.provider = "auto"
         self.client.openai_key = "sk-test-mock-key"
@@ -71,7 +72,7 @@ class TestAIModelGateway(unittest.TestCase):
 
         # First call (OpenAI) raises TimeoutError, Second call (Gemini) succeeds
         gemini_mock_resp = MagicMock()
-        gemini_mock_resp.read.return_value = json.dumps({
+        gemini_mock_resp.json.return_value = {
             "candidates": [{
                 "content": {
                     "parts": [{
@@ -83,11 +84,12 @@ class TestAIModelGateway(unittest.TestCase):
                     }]
                 }
             }]
-        }).encode("utf-8")
+        }
+        gemini_mock_resp.raise_for_status.return_value = None
 
-        mock_urlopen.side_effect = [
-            urllib.error.URLError("Connection timed out"), # OpenAI fails
-            MagicMock(__enter__=MagicMock(return_value=gemini_mock_resp)) # Gemini succeeds
+        mock_client_cls.return_value.__enter__.return_value.post.side_effect = [
+            TimeoutError("Connection timed out"),  # OpenAI fails
+            gemini_mock_resp,  # Gemini succeeds
         ]
 
         res = self.client.generate_socratic_response(
@@ -102,17 +104,17 @@ class TestAIModelGateway(unittest.TestCase):
         self.assertIn("Ohm's Law", res["socratic_cue"])
         self.assertTrue(res["is_safe"])
 
-    @patch("urllib.request.urlopen")
-    def test_gemini_failure_falls_back_to_local_socratic(self, mock_urlopen):
+    @patch("app.ai.llm_client.httpx.Client")
+    def test_gemini_failure_falls_back_to_local_socratic(self, mock_client_cls):
         """Verify that when both cloud providers fail, gateway falls back to local verified Socratic."""
         self.client.provider = "auto"
         self.client.openai_key = "sk-test-mock-key"
         self.client.gemini_key = "gemini-test-mock-key"
 
         # Both providers fail with network errors
-        mock_urlopen.side_effect = [
-            urllib.error.URLError("OpenAI 503 Service Unavailable"),
-            urllib.error.URLError("Gemini 503 Quota Exceeded")
+        mock_client_cls.return_value.__enter__.return_value.post.side_effect = [
+            RuntimeError("OpenAI 503 Service Unavailable"),
+            RuntimeError("Gemini 503 Quota Exceeded"),
         ]
 
         res = self.client.generate_socratic_response(
@@ -128,21 +130,22 @@ class TestAIModelGateway(unittest.TestCase):
         self.assertIn("network", res["answer"].lower())
         self.assertTrue(res["is_safe"])
 
-    @patch("urllib.request.urlopen")
-    def test_malformed_llm_markdown_json_is_safely_extracted(self, mock_urlopen):
+    @patch("app.ai.llm_client.httpx.Client")
+    def test_malformed_llm_markdown_json_is_safely_extracted(self, mock_client_cls):
         """Verify that markdown codeblock wrapped JSON (```json ... ```) is cleanly parsed."""
         self.client.provider = "openai"
         self.client.openai_key = "sk-test-mock-key"
 
         mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps({
+        mock_resp.json.return_value = {
             "choices": [{
                 "message": {
                     "content": "```json\n{\n  \"explanation\": \"Markdown formatted explanation.\",\n  \"socratic_cue\": \"Think deeper\",\n  \"follow_up_questions\": [\"Q1\"]\n}\n```"
                 }
             }]
-        }).encode("utf-8")
-        mock_urlopen.return_value.__enter__.return_value = mock_resp
+        }
+        mock_resp.raise_for_status.return_value = None
+        mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
 
         res = self.client.generate_socratic_response(
             question="what is force",
@@ -155,8 +158,8 @@ class TestAIModelGateway(unittest.TestCase):
         self.assertEqual(res["answer"], "Markdown formatted explanation.")
         self.assertEqual(res["socratic_cue"], "Think deeper")
 
-    @patch("urllib.request.urlopen")
-    def test_llm_output_safety_gate_intercepts_prohibited_content(self, mock_urlopen):
+    @patch("app.ai.llm_client.httpx.Client")
+    def test_llm_output_safety_gate_intercepts_prohibited_content(self, mock_client_cls):
         """
         Verify that if an external LLM hallucinates or generates prohibited content,
         the post-LLM SafetyEngine intercepts it and replaces it with a safe curriculum redirection.
@@ -165,8 +168,7 @@ class TestAIModelGateway(unittest.TestCase):
         self.client.openai_key = "sk-test-mock-key"
 
         mock_resp = MagicMock()
-        # Mocking an unsafe / inappropriate response
-        mock_resp.read.return_value = json.dumps({
+        mock_resp.json.return_value = {
             "choices": [{
                 "message": {
                     "content": json.dumps({
@@ -176,8 +178,9 @@ class TestAIModelGateway(unittest.TestCase):
                     })
                 }
             }]
-        }).encode("utf-8")
-        mock_urlopen.return_value.__enter__.return_value = mock_resp
+        }
+        mock_resp.raise_for_status.return_value = None
+        mock_client_cls.return_value.__enter__.return_value.post.return_value = mock_resp
 
         res = self.client.generate_socratic_response(
             question="how to gamble online",
@@ -193,6 +196,26 @@ class TestAIModelGateway(unittest.TestCase):
         self.assertNotIn("gambling", res["answer"].lower())
 
     def test_rag_decoupled_inquiry_intent_routing(self):
+        from app.models.models import CurriculumChunk
+        from app.embeddings.embedder import embed_content
+        from tests.fixtures.curriculum_corpus import CURRICULUM_DOCUMENT_CORPUS
+        existing_docs = {r[0] for r in self.db.query(CurriculumChunk.source_doc).all()}
+        added = False
+        for row in CURRICULUM_DOCUMENT_CORPUS:
+            if row.get("doc_id") not in existing_docs:
+                self.db.add(CurriculumChunk(
+                    source_id=None,
+                    source_doc=row.get("doc_id"),
+                    subject=row["subject"],
+                    topic=row["topic"],
+                    grade_level=row.get("grade", 10),
+                    section=row.get("section"),
+                    chunk_text=row["text"],
+                    embedding=embed_content(row["text"], row["topic"], row["subject"]),
+                ))
+                added = True
+        if added:
+            self.db.commit()
         """
         Verify that asking 'what is computer network' with Quadratic Equations lesson open
         routes to Computer Science domain and doesn't pollute answer with discriminant formula.
@@ -209,7 +232,7 @@ class TestAIModelGateway(unittest.TestCase):
 
         self.assertEqual(res["topic"], "Computer Networks")
         self.assertEqual(res["subject"], "Computer Science")
-        self.assertIn("Computer Science", res["grounding_source"])
+        self.assertIn("Computer Networks", res["grounding_source"])
         self.assertNotIn("discriminant", res["answer"].lower())
         self.assertTrue(res["is_safe"])
 

@@ -21,7 +21,11 @@ def get_flashcard_deck(
     db: Session = Depends(get_db)
 ):
     profile = db.query(StudentProfile).filter(StudentProfile.user_id == current_user.id).first()
-    grade = profile.school_class.grade_level if (profile and profile.school_class) else 10
+    grade = (
+        profile.school_class.grade_level
+        if (profile and profile.school_class)
+        else ((profile.grade_level if profile and profile.grade_level else 10))
+    )
     board = profile.board if profile else "CBSE"
 
     # 1. First get flashcards matching due spaced repetition topics

@@ -2,13 +2,20 @@ import os
 import json
 import re
 import logging
-import urllib.request
-import urllib.error
+import threading
+import httpx
 from typing import Dict, Any, List, Optional
 
+from app.core.circuit_breaker import get_circuit_breaker
 from app.safety.prompt_injection import PromptInjectionDetector
 
 logger = logging.getLogger(__name__)
+
+# Bounded semaphore prevents slow external LLM calls from exhausting FastAPI's worker thread pool (H.3)
+_LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY", "12")))
+_LLM_SEMAPHORE = threading.BoundedSemaphore(_LLM_MAX_CONCURRENCY)
+_OPENAI_CB = get_circuit_breaker("openai_llm", failure_threshold=3, recovery_timeout_seconds=30.0)
+_GEMINI_CB = get_circuit_breaker("gemini_llm", failure_threshold=3, recovery_timeout_seconds=30.0)
 
 STUDENT_SYSTEM_PROMPT = """You are Edufeedia Tutor, an encouraging, safe, and pedagogical AI tutor designed for students under 18 (Grades 6–12).
 Your mission is to help students truly understand curriculum concepts through first-principles reasoning and the Socratic method, not simply give answers.
@@ -43,7 +50,7 @@ class LLMClient:
         self.gemini_key = os.getenv("GEMINI_API_KEY")
         self.anthropic_key = os.getenv("ANTHROPIC_API_KEY")
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
         try:
             self.timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "10.0"))
         except ValueError:
@@ -55,34 +62,61 @@ class LLMClient:
         curriculum_context: str,
         topic: str,
         student_grade: int = 10,
-        subject: str = "General"
+        subject: str = "General",
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        provider: Optional[str] = None
     ) -> Dict[str, Any]:
         # 1. Prompt Injection Sanitization (Input Safety)
         sanitized_q = self._sanitize_prompt(question)
+        target_provider = (provider or self.provider).lower()
 
         raw_response: Optional[Dict[str, Any]] = None
 
         # 2. Try OpenAI Provider (if key exists and provider is 'openai' or 'auto')
-        if (self.provider in ("openai", "auto")) and self.openai_key:
-            try:
-                res = self._call_openai(sanitized_q, curriculum_context, topic, student_grade, subject)
-                if res:
-                    res["provider"] = "openai"
-                    res["model"] = self.openai_model
-                    raw_response = res
-            except Exception as e:
-                logger.warning(f"[OpenAI Provider Failure -> Falling back to secondary]: {e}")
+        acquired = False
+        if (target_provider in ("openai", "gemini", "auto")) and (self.openai_key or self.gemini_key):
+            acquired = _LLM_SEMAPHORE.acquire(blocking=False)
+            if not acquired:
+                logger.warning("[LLM Concurrency Saturated -> Falling back to local Socratic engine]")
 
-        # 3. Try Gemini Provider (if OpenAI failed/skipped, key exists, and provider is 'gemini' or 'auto')
-        if raw_response is None and (self.provider in ("gemini", "auto")) and self.gemini_key:
-            try:
-                res = self._call_gemini(sanitized_q, curriculum_context, topic, student_grade, subject)
-                if res:
-                    res["provider"] = "gemini"
-                    res["model"] = self.gemini_model
-                    raw_response = res
-            except Exception as e:
-                logger.warning(f"[Gemini Provider Failure -> Falling back to local]: {e}")
+        try:
+            if acquired and (target_provider in ("openai", "auto")) and self.openai_key:
+                if _OPENAI_CB.allow_request():
+                    try:
+                        res = self._call_openai(sanitized_q, curriculum_context, topic, student_grade, subject, conversation_history)
+                        if res:
+                            _OPENAI_CB.record_success()
+                            res["provider"] = "openai"
+                            res["model"] = self.openai_model
+                            raw_response = res
+                        else:
+                            _OPENAI_CB.record_failure()
+                    except Exception as e:
+                        _OPENAI_CB.record_failure(e)
+                        logger.warning(f"[OpenAI Provider Failure -> Falling back to secondary]: {e}")
+                else:
+                    logger.warning("[OpenAI Circuit Breaker OPEN -> Skipping to secondary]")
+
+            # 3. Try Gemini Provider (if OpenAI failed/skipped, key exists, and provider is 'gemini' or 'auto')
+            if acquired and raw_response is None and (target_provider in ("gemini", "auto")) and self.gemini_key:
+                if _GEMINI_CB.allow_request():
+                    try:
+                        res = self._call_gemini(sanitized_q, curriculum_context, topic, student_grade, subject, conversation_history)
+                        if res:
+                            _GEMINI_CB.record_success()
+                            res["provider"] = "gemini"
+                            res["model"] = self.gemini_model
+                            raw_response = res
+                        else:
+                            _GEMINI_CB.record_failure()
+                    except Exception as e:
+                        _GEMINI_CB.record_failure(e)
+                        logger.warning(f"[Gemini Provider Failure -> Falling back to local]: {e}")
+                else:
+                    logger.warning("[Gemini Circuit Breaker OPEN -> Falling back to local]")
+        finally:
+            if acquired:
+                _LLM_SEMAPHORE.release()
 
         # 4. Deterministic Local Socratic Engine Fallback (Zero-latency, 100% reliable)
         if raw_response is None:
@@ -95,7 +129,8 @@ class LLMClient:
         try:
             final_response = self._audit_output_safety(raw_response, student_grade)
         except Exception as e:
-            logger.error(f"[CRITICAL: Safety Engine Failure -> Failing Closed]: {e}")
+            if os.getenv("ENVIRONMENT") != "test":
+                logger.warning(f"[Safety Gate Failing Closed]: {e}")
             final_response = {
                 "answer": "Safety Alert: We encountered an unexpected validation check error. As a student safety precaution, this response has been withheld.",
                 "socratic_cue": "Let's review the verified curriculum textbook lesson together.",
@@ -111,30 +146,35 @@ class LLMClient:
         context: str,
         topic: str,
         grade: int,
-        subject: str
+        subject: str,
+        conversation_history: Optional[List[Dict[str, str]]] = None
     ) -> Optional[Dict[str, Any]]:
         user_prompt = f"STUDENT GRADE: {grade}\nSUBJECT: {subject}\nTOPIC: {topic}\nVERIFIED CURRICULUM CONTEXT:\n{context}\n\nSTUDENT QUESTION: {question}"
+        messages = [{"role": "system", "content": STUDENT_SYSTEM_PROMPT}]
+        if conversation_history:
+            for turn in conversation_history[-6:]:
+                r = "assistant" if turn.get("role") in ("assistant", "tutor") else "user"
+                messages.append({"role": r, "content": turn.get("text") or turn.get("content", "")})
+        messages.append({"role": "user", "content": user_prompt})
+
         req_data = {
             "model": self.openai_model,
-            "messages": [
-                {"role": "system", "content": STUDENT_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt}
-            ],
+            "messages": messages,
             "temperature": 0.3,
             "response_format": {"type": "json_object"}
         }
 
-        req = urllib.request.Request(
-            "https://api.openai.com/v1/chat/completions",
-            data=json.dumps(req_data).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.openai_key}"
-            }
-        )
-
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            resp = client.post(
+                "https://api.openai.com/v1/chat/completions",
+                json=req_data,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.openai_key}",
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
             content = data["choices"][0]["message"]["content"]
             parsed = self._extract_json_payload(content)
             return {
@@ -154,30 +194,36 @@ class LLMClient:
         context: str,
         topic: str,
         grade: int,
-        subject: str
+        subject: str,
+        conversation_history: Optional[List[Dict[str, str]]] = None
     ) -> Optional[Dict[str, Any]]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent?key={self.gemini_key}"
         user_prompt = f"{STUDENT_SYSTEM_PROMPT}\n\nSTUDENT GRADE: {grade}\nSUBJECT: {subject}\nTOPIC: {topic}\nVERIFIED CURRICULUM CONTEXT:\n{context}\n\nSTUDENT QUESTION: {question}"
+        
+        contents = []
+        if conversation_history:
+            for turn in conversation_history[-6:]:
+                role = "model" if turn.get("role") in ("assistant", "tutor") else "user"
+                contents.append({"role": role, "parts": [{"text": turn.get("text") or turn.get("content", "")}]})
+        contents.append({"role": "user", "parts": [{"text": user_prompt}]})
+
         req_data = {
-            "contents": [
-                {
-                    "parts": [{"text": user_prompt}]
-                }
-            ],
+            "contents": contents,
             "generationConfig": {
                 "temperature": 0.3,
                 "responseMimeType": "application/json"
             }
         }
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(req_data).encode("utf-8"),
-            headers={"Content-Type": "application/json"}
-        )
-
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            resp = client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent",
+                params={"key": self.gemini_key},
+                json=req_data,
+                headers={"Content-Type": "application/json"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
             candidates = data.get("candidates", [])
             if candidates:
                 content_text = candidates[0]["content"]["parts"][0]["text"]

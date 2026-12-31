@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { BookOpen, CheckCircle, XCircle, Users, ShieldCheck, Loader2, AlertCircle, PlusCircle, Sparkles, Trash2, Edit3, Send, Check } from 'lucide-react';
 import { fetchTeacherPendingQueue, reviewStagedContent, fetchTeacherClasses, fetchClassAnalytics, apiGenerateQuizDraft, apiCreateCustomQuiz } from '../services/api';
+import IngestionReview from './IngestionReview';
 
 export default function TeacherDashboard() {
   const [classes, setClasses] = useState([]);
@@ -754,6 +755,7 @@ export default function TeacherDashboard() {
           </div>
         </div>
       )}
+      <IngestionReview />
     </div>
   );
 }

@@ -7,7 +7,7 @@ import uuid
 from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
-from jose import jwt
+import jwt
 
 # Ensure backend root in path
 backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -443,8 +443,9 @@ class TestDeepSecurityMatrix(unittest.TestCase):
     # =========================================================================
 
     def test_google_oauth_rejects_unverified_email(self):
-        """Google login rejects tokens where email_verified claim is False."""
-        with patch("app.routers.auth.verify_google_id_token") as mock_verify:
+        """Google login rejects tokens where email_verified claim is False (when enabled)."""
+        with patch("app.routers.auth.settings.GOOGLE_OAUTH_ENABLED", True), \
+             patch("app.routers.auth.verify_google_id_token") as mock_verify:
             mock_verify.return_value = {
                 "email": "unverified_oauth@example.com",
                 "email_verified": False,
@@ -455,10 +456,11 @@ class TestDeepSecurityMatrix(unittest.TestCase):
             self.assertIn("not verified", res.json()["detail"].lower())
 
     def test_google_oauth_rejects_invalid_token(self):
-        """Google login returns 400 when Google ID token fails verification."""
-        with patch("app.routers.auth.verify_google_id_token") as mock_verify:
+        """Google login returns 400 when Google ID token fails verification (when enabled)."""
+        with patch("app.routers.auth.settings.GOOGLE_OAUTH_ENABLED", True), \
+             patch("app.routers.auth.verify_google_id_token") as mock_verify:
             mock_verify.return_value = None
-            res = self.client.post("/api/v1/auth/google", json={"id_token": "malformed_token"})
+            res = self.client.post("/api/v1/auth/google", json={"id_token": "malformed_google_id_token_value"})
             self.assertEqual(res.status_code, 400)
             self.assertIn("invalid", res.json()["detail"].lower())
 

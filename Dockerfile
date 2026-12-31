@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Final Production Image
 FROM python:3.12-slim
@@ -23,8 +23,7 @@ WORKDIR /app
 # Create non-root unprivileged app user for under-18 container security
 RUN groupadd -r edufeedia && useradd -r -g edufeedia edufeedia
 
-COPY --from=builder /root/.local /home/edufeedia/.local
-ENV PATH=/home/edufeedia/.local/bin:$PATH
+COPY --from=builder /usr/local /usr/local
 
 COPY --chown=edufeedia:edufeedia . /app
 RUN chmod +x /app/entrypoint.sh
@@ -35,6 +34,11 @@ EXPOSE 8000
 
 ENV ENVIRONMENT=production
 ENV PYTHONUNBUFFERED=1
+ENV FORWARDED_ALLOW_IPS="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+ENV UVICORN_WORKERS=2
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/live').read()"
 
 ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["python", "-m", "uvicorn", "app.main:app", "--app-dir", "backend", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "exec python -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS} --proxy-headers --forwarded-allow-ips=\"${FORWARDED_ALLOW_IPS}\""]

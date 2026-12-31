@@ -138,7 +138,8 @@ class EmailService:
         """
         Dispatches an invitation link for a teacher or school administrator to activate their account.
         """
-        activation_link = f"https://edufeedia.com/activate?token={invitation_token}"
+        from app.config import settings
+        activation_link = f"{settings.PUBLIC_BASE_URL}/activate?token={invitation_token}"
         subject = f"Invitation to join {school_name} on Edufeedia ({role.replace('_', ' ').title()})"
         plain_body = (
             f"Hello,\n\n"
@@ -168,7 +169,8 @@ class EmailService:
         """
         Dispatches an invitation link for a legal guardian to establish their account and provide verifiable consent.
         """
-        activation_link = f"https://edufeedia.com/activate?token={invitation_token}"
+        from app.config import settings
+        activation_link = f"{settings.PUBLIC_BASE_URL}/activate?token={invitation_token}"
         subject = f"Parent/Guardian Account Activation for {student_name} on Edufeedia"
         plain_body = (
             f"Hello,\n\n"
@@ -199,7 +201,8 @@ class EmailService:
         """
         Dispatches a 15-minute time-limited password reset link to user.
         """
-        reset_link = f"https://edufeedia.com/reset-password?token={reset_token}"
+        from app.config import settings
+        reset_link = f"{settings.PUBLIC_BASE_URL}/reset-password?token={reset_token}"
         subject = "Edufeedia Account Password Reset Request"
         plain_body = (
             f"Hello {recipient_name},\n\n"

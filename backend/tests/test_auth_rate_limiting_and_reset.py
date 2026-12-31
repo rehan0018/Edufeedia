@@ -130,7 +130,7 @@ class TestAuthRateLimitingAndReset(unittest.TestCase):
         # 9th attempt must trigger 429 lockout
         lockout_res = client.post("/api/v1/auth/login", json={"email": email, "password": "RealPassword123!"})
         self.assertEqual(lockout_res.status_code, 429)
-        self.assertIn("locked", lockout_res.json()["detail"].lower())
+        self.assertIn("too many failed login attempts", lockout_res.json()["detail"].lower())
 
         self.db.delete(target_user)
         self.db.commit()
@@ -206,12 +206,14 @@ class TestAuthRateLimitingAndReset(unittest.TestCase):
         self.db.add(parent_user)
         self.db.commit()
 
-        # Student sends guardian invite to this parent's email
+        # Student sends guardian invite to this parent's email (stored hashed per C24)
+        import hashlib
         inv_token = f"tok-{uuid.uuid4().hex}"
+        inv_token_hash = hashlib.sha256(inv_token.encode("utf-8")).hexdigest()
         inv = PendingGuardianInvitation(
             student_user_id=self.user.id,
             guardian_email=parent_email,
-            invitation_token=inv_token,
+            invitation_token=inv_token_hash,
             status="pending",
             expires_at=datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)
         )

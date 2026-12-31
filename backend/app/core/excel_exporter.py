@@ -1,13 +1,14 @@
+import io
 import os
 from pathlib import Path
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 from app.models.models import (
     User, StudentProfile, ContentItem, QuizAttempt,
-    UserInteraction, Flashcard, ClassAssignment, SpacedRepetitionSchedule
+    UserInteraction, Flashcard, ClassAssignment, SchoolClass, SpacedRepetitionSchedule
 )
 
 # Output Excel path in the project root
@@ -48,21 +49,18 @@ def auto_fit_columns(ws):
                 max_len = len(val_str)
         ws.column_dimensions[col_letter].width = min(40, max(12, max_len + 3))
 
-def sync_database_to_excel(db: Session, export_path: str = None, school_id: str = None) -> str:
+def build_excel_workbook(db: Session, school_id: str = None) -> openpyxl.Workbook:
     """
-    Reads SQL tables and exports a structured, read-only Excel workbook (.xlsx).
-    Strictly scoped to the tenant school_id when invoked by a school administrator.
+    Reads SQL tables and constructs an isolated, tenant-scoped Excel workbook in memory.
+    Never writes to a shared on-disk path (eliminates cross-tenant overwrite races).
     """
-    target_path = Path(export_path) if export_path else DEFAULT_EXCEL_PATH
-    
     wb = openpyxl.Workbook()
-    # Remove default sheet
     wb.remove(wb.active)
 
     # 1. Sheet: Users (scoped)
     ws_users = wb.create_sheet(title="Users")
     ws_users.append(["User ID", "Full Name", "Email Address", "Role", "School Domain", "Is Verified", "Created Date"])
-    user_query = db.query(User)
+    user_query = db.query(User).options(joinedload(User.school))
     if school_id:
         user_query = user_query.filter(User.school_id == school_id)
     users = user_query.all()
@@ -225,16 +223,22 @@ def sync_database_to_excel(db: Session, export_path: str = None, school_id: str 
     style_header_row(ws_assign, "Class_Assignments")
     auto_fit_columns(ws_assign)
 
-    # Save workbook with safe Windows lock handling
+    return wb
+
+
+def export_database_to_excel_bytes(db: Session, school_id: str = None) -> io.BytesIO:
+    """Streams a tenant-scoped Excel workbook into a fresh per-request BytesIO buffer."""
+    wb = build_excel_workbook(db, school_id=school_id)
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+def sync_database_to_excel(db: Session, export_path: str = None, school_id: str = None) -> str:
+    """CLI/script helper writing a workbook to an explicit path (never used by concurrent HTTP requests)."""
+    target_path = Path(export_path) if export_path else DEFAULT_EXCEL_PATH
+    wb = build_excel_workbook(db, school_id=school_id)
     os.makedirs(target_path.parent, exist_ok=True)
-    try:
-        wb.save(target_path)
-    except PermissionError:
-        # File is locked because it is currently open in Microsoft Excel
-        alt_path = target_path.with_name(f"{target_path.stem}_latest.xlsx")
-        try:
-            wb.save(alt_path)
-            return str(alt_path)
-        except Exception:
-            pass
+    wb.save(target_path)
     return str(target_path)

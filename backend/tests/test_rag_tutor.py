@@ -15,8 +15,38 @@ client = TestClient(app)
 class TestRAGTutor(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from seed import seed_database
-        seed_database()
+        try:
+            from scripts.seed_demo_data import seed_demo_data
+            seed_demo_data()
+        except ImportError:
+            from seed import seed_database
+            seed_database()
+        # Explicitly seed curriculum chunks for RAG tutor tests (runtime auto-seeding removed per C18)
+        from app.models.models import CurriculumChunk
+        from app.embeddings.embedder import embed_content
+        from tests.fixtures.curriculum_corpus import CURRICULUM_DOCUMENT_CORPUS
+        db = SessionLocal()
+        try:
+            if db.query(CurriculumChunk).count() < len(CURRICULUM_DOCUMENT_CORPUS):
+                existing_docs = {r[0] for r in db.query(CurriculumChunk.source_doc).all()}
+                for row in CURRICULUM_DOCUMENT_CORPUS:
+                    if row.get("doc_id") in existing_docs:
+                        continue
+                    db.add(CurriculumChunk(
+                        source_id=None,
+                        source_doc=row.get("doc_id"),
+                        source_url=row.get("source_url"),
+                        subject=row["subject"],
+                        topic=row["topic"],
+                        grade_level=row.get("grade", 10),
+                        chapter=row.get("chapter"),
+                        section=row.get("section"),
+                        chunk_text=row["text"],
+                        embedding=embed_content(row["text"], row["topic"], row["subject"]),
+                    ))
+                db.commit()
+        finally:
+            db.close()
         # Authenticate as student
         res = client.post("/api/v1/auth/login", json={
             "email": "rahul@apexschool.edu",
@@ -94,6 +124,24 @@ class TestRAGTutor(unittest.TestCase):
             self.assertNotIn("discriminant", answer_lower)
         finally:
             db.close()
+
+    def test_tutor_api_endpoint_report(self):
+        res = client.post(
+            "/api/v1/tutor/report",
+            headers=self.student_headers,
+            json={
+                "conversation_id": "test-conv-123",
+                "question": "Can you explain photosynthesis?",
+                "response_text": "Photosynthesis is the process by which green plants make food.",
+                "reason": "Inaccurate or out of syllabus",
+                "topic": "Photosynthesis",
+                "details": "Flagged from test suite"
+            }
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["status"], "success")
+        self.assertIn("report_id", data)
 
 if __name__ == "__main__":
     unittest.main()

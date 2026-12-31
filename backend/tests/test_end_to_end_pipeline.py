@@ -55,11 +55,21 @@ class TestEndToEndEdufeediaPipeline(unittest.TestCase):
             "board": "CBSE",
             "content_type": "interactive"
         }
-        res_submit = client.post(
-            "/api/v1/content/ingestion/submit",
-            headers=self.teacher_headers,
-            json=ingest_payload
-        )
+        import socket
+        from unittest.mock import patch
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        fake_html = {
+            "success": True,
+            "title": "Projectile Motion and Quadratic Trajectories",
+            "extracted_text": "Interactive physics simulation calculating parabolic trajectory, launch velocity, range, and gravitational acceleration for Class 10 CBSE Physics."
+        }
+        with patch("app.ingestion.source_verifier.socket.getaddrinfo", return_value=fake_dns), \
+             patch("app.ingestion.state_machine.HTMLExtractor.fetch_and_extract", return_value=fake_html):
+            res_submit = client.post(
+                "/api/v1/content/ingestion/submit",
+                headers=self.teacher_headers,
+                json=ingest_payload
+            )
         self.assertIn(res_submit.status_code, [200, 201])
         data_submit = res_submit.json()
         self.assertTrue(data_submit["success"])

@@ -1,6 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Search, BookOpen, PlayCircle, CheckCircle2, Award, Clock, ShieldCheck, Sparkles, Filter } from 'lucide-react';
 import { fetchExploreCatalog } from '../services/api';
+import { SkeletonCardGrid } from './Skeleton';
+import StateMessage from './StateMessage';
 
 const SUBJECT_CATEGORIES = ['All', 'Computer Science', 'Science', 'Mathematics', 'Coding', 'Space'];
 
@@ -11,29 +13,59 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
   const [selectedSubject, setSelectedSubject] = useState('All');
   const [selectedGrade, setSelectedGrade] = useState('');
   const [error, setError] = useState('');
+  const latestRequestIdRef = useRef(0);
+  const abortRef = useRef(null);
 
-  const loadCatalog = async () => {
+  const fetchItems = async () => {
+    const trimmed = searchQuery.trim();
+    // Skip single-character full-text scans (allow empty string for full browse)
+    const effectiveQuery = trimmed.length === 1 ? '' : trimmed;
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const requestId = ++latestRequestIdRef.current;
     setLoading(true);
     setError('');
+
     try {
-      const data = await fetchExploreCatalog({
-        query: searchQuery,
-        subject: selectedSubject,
-        grade_level: selectedGrade ? parseInt(selectedGrade) : undefined
-      });
-      setCatalog(data);
+      const data = await fetchExploreCatalog(
+        {
+          query: effectiveQuery,
+          subject: selectedSubject,
+          grade_level: selectedGrade ? parseInt(selectedGrade) : undefined
+        },
+        { signal: controller.signal }
+      );
+      if (requestId === latestRequestIdRef.current) {
+        setCatalog(data);
+      }
     } catch (err) {
-      setError('Unable to load catalog items from the learning server.');
+      if (err?.name === 'AbortError') return;
+      if (requestId === latestRequestIdRef.current) {
+        setError(err.message || 'Unable to load catalog items from the learning server.');
+      }
     } finally {
-      setLoading(false);
+      if (requestId === latestRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    let isCancelled = false;
     const timer = setTimeout(() => {
-      loadCatalog();
+      if (!isCancelled) {
+        fetchItems();
+      }
     }, 250);
-    return () => clearTimeout(timer);
+
+    return () => {
+      isCancelled = true;
+      clearTimeout(timer);
+      abortRef.current?.abort();
+    };
   }, [searchQuery, selectedSubject, selectedGrade]);
 
   return (
@@ -41,7 +73,7 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
       {/* Header */}
       <div style={{ marginBottom: '24px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-          <Sparkles size={24} color="var(--accent-cyan)" />
+          <Sparkles size={24} color="var(--brand-primary)" />
           <h1 style={{ fontSize: '1.75rem', fontWeight: 800 }}>Explore Curriculum Catalog</h1>
         </div>
         <p style={{ color: 'var(--text-secondary)', fontSize: '0.95rem' }}>
@@ -65,7 +97,7 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
                 width: '100%',
                 padding: '12px 14px 12px 42px',
                 borderRadius: 'var(--radius-md)',
-                background: 'var(--bg-space)',
+                background: 'var(--bg-soft-blue)',
                 border: '1px solid var(--border-subtle)',
                 color: 'var(--text-primary)',
                 fontSize: '0.95rem',
@@ -84,7 +116,7 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
               style={{
                 padding: '12px 16px',
                 borderRadius: 'var(--radius-md)',
-                background: 'var(--bg-space)',
+                background: 'var(--bg-soft-blue)',
                 border: '1px solid var(--border-subtle)',
                 color: 'var(--text-primary)',
                 fontSize: '0.9rem',
@@ -107,8 +139,8 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
               onClick={() => setSelectedSubject(subj)}
               className="btn btn-sm"
               style={{
-                background: selectedSubject === subj ? 'linear-gradient(135deg, var(--accent-cyan), var(--accent-purple))' : 'var(--bg-space)',
-                color: selectedSubject === subj ? '#0a0f1d' : 'var(--text-secondary)',
+                background: selectedSubject === subj ? 'var(--brand-primary)' : 'var(--bg-soft-blue)',
+                color: selectedSubject === subj ? '#FFFFFF' : 'var(--text-secondary)',
                 fontWeight: selectedSubject === subj ? 700 : 500,
                 border: selectedSubject === subj ? 'none' : '1px solid var(--border-subtle)',
                 borderRadius: '20px',
@@ -121,45 +153,36 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
         </div>
       </div>
 
-      {/* Error state */}
+      {/* Actionable Error State */}
       {error && (
-        <div style={{
-          padding: '14px 18px',
-          borderRadius: 'var(--radius-md)',
-          background: 'hsla(346, 84%, 61%, 0.15)',
-          border: '1px solid var(--accent-rose)',
-          color: 'var(--accent-rose)',
-          marginBottom: '24px'
-        }}>
-          {error}
+        <div style={{ marginBottom: '24px' }}>
+          <StateMessage
+            variant="error"
+            title="Could not load curriculum catalog"
+            description={error}
+            actionLabel="Retry Search"
+            onAction={() => fetchItems(true)}
+          />
         </div>
       )}
 
       {/* Loading state */}
       {loading ? (
-        <div style={{ textAlign: 'center', padding: '60px 0', color: 'var(--text-secondary)' }}>
-          <div className="spinner" style={{ margin: '0 auto 16px auto' }}></div>
-          <p>Querying verified curriculum resources...</p>
-        </div>
+        <SkeletonCardGrid count={6} label="Querying verified curriculum resources..." />
       ) : catalog.length === 0 ? (
-        <div className="glass-panel" style={{ textAlign: 'center', padding: '60px 24px' }}>
-          <BookOpen size={48} style={{ color: 'var(--text-muted)', marginBottom: '16px' }} />
-          <h3 style={{ fontSize: '1.2rem', marginBottom: '8px' }}>No matching curriculum items found</h3>
-          <p style={{ color: 'var(--text-secondary)', maxWidth: '400px', margin: '0 auto 16px auto' }}>
-            Try adjusting your search keywords or switching subject filters to discover lessons.
-          </p>
-          <button
-            className="btn btn-outline btn-sm"
-            onClick={() => { setSearchQuery(''); setSelectedSubject('All'); setSelectedGrade(''); }}
-          >
-            Clear Filters
-          </button>
-        </div>
+        <StateMessage
+          variant="empty"
+          icon={BookOpen}
+          title="No matching curriculum items found"
+          description="Try adjusting your search keywords or switching subject filters to discover lessons."
+          actionLabel="Clear Filters"
+          onAction={() => { setSearchQuery(''); setSelectedSubject('All'); setSelectedGrade(''); }}
+        />
       ) : (
         /* Catalog Cards Grid */
         <div style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 320px), 1fr))',
           gap: '20px'
         }}>
           {catalog.map((item) => (
@@ -172,7 +195,7 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
                 justifyContent: 'space-between',
                 padding: '20px',
                 transition: 'transform 0.2s ease, border-color 0.2s ease',
-                border: item.is_completed ? '1px solid hsla(160, 84%, 39%, 0.4)' : '1px solid var(--border-subtle)'
+                border: item.is_completed ? '1px solid var(--accent-mint)' : '1px solid var(--border-subtle)'
               }}
             >
               <div>
@@ -186,21 +209,21 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
                     padding: '4px 10px',
                     borderRadius: '12px',
                     background: item.subject === 'Computer Science' || item.subject === 'Coding'
-                      ? 'hsla(186, 100%, 50%, 0.15)'
+                      ? 'rgba(37, 99, 235, 0.12)'
                       : item.subject === 'Mathematics'
-                      ? 'hsla(263, 70%, 58%, 0.15)'
-                      : 'hsla(160, 84%, 39%, 0.15)',
+                      ? 'rgba(23, 59, 108, 0.12)'
+                      : 'rgba(52, 191, 163, 0.12)',
                     color: item.subject === 'Computer Science' || item.subject === 'Coding'
-                      ? 'var(--accent-cyan)'
+                      ? 'var(--brand-primary)'
                       : item.subject === 'Mathematics'
-                      ? 'var(--accent-purple)'
-                      : 'var(--accent-emerald)'
+                      ? 'var(--brand-dark)'
+                      : 'var(--accent-mint)'
                   }}>
                     {item.subject} • Grade {item.grade_level}
                   </span>
 
                   {item.is_completed && (
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '4px', color: 'var(--accent-emerald)', fontSize: '0.8rem', fontWeight: 600 }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '4px', color: 'var(--accent-mint)', fontSize: '0.8rem', fontWeight: 600 }}>
                       <CheckCircle2 size={15} /> Completed
                     </span>
                   )}
@@ -240,10 +263,10 @@ export default function ExploreCatalog({ onOpenLesson, onOpenQuiz }) {
                     <Clock size={14} /> {item.duration_minutes ?? 12} min
                   </span>
                   <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <ShieldCheck size={14} color="var(--accent-emerald)" /> Safe EDU
+                    <ShieldCheck size={14} color="var(--accent-mint)" /> Safe EDU
                   </span>
                   <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <Award size={14} color="var(--accent-gold)" /> {item.edu_score ?? 98}% Score
+                    <Award size={14} color="var(--accent-yellow)" /> {item.edu_score ?? 98}% Score
                   </span>
                 </div>
 

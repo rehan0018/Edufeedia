@@ -6,6 +6,7 @@ from sqlalchemy import func
 
 from app.database import get_db
 from app.models.models import User, StudentProfile, SchoolClass, QuizAttempt, StudentProgress
+from app.core.redis_client import redis_client
 from app.core.security import get_current_user, RoleChecker
 
 router = APIRouter(prefix="/challenges", tags=["challenges"])
@@ -20,10 +21,15 @@ def get_weekly_challenge(
     Pedagogical focus: Collaborative class-level mastery rather than toxic child rankings.
     """
     today = datetime.date.today()
+    cache_key = f"cache:challenges:weekly:{today.isoformat()}"
+    cached = redis_client.get_json(cache_key)
+    if cached is not None:
+        return cached
+
     days_to_sunday = 6 - today.weekday() if today.weekday() <= 6 else 0
     next_monday = today + datetime.timedelta(days=days_to_sunday + 1)
 
-    return {
+    payload = {
         "id": "chal-weekly-2026-w34",
         "title": "Weekly STEM Momentum Challenge",
         "subject_focus": "Science & Computer Networks",
@@ -38,6 +44,8 @@ def get_weekly_challenge(
             "starts": next_monday.isoformat()
         }
     }
+    redis_client.set_json(cache_key, payload, ttl_seconds=300)
+    return payload
 
 @router.get("/class-leaderboard")
 def get_class_leaderboard(
@@ -53,26 +61,46 @@ def get_class_leaderboard(
     if not school_id and current_user.student_profile:
         school_id = current_user.student_profile.school_id
 
-    # Filter strictly by school tenant boundary
-    class_query = db.query(SchoolClass)
-    if school_id:
-        class_query = class_query.filter(SchoolClass.school_id == school_id)
-    classes = class_query.all()
-    
+    # Filter strictly by school tenant boundary (default-deny when unassigned)
+    if not school_id:
+        return []
+    classes = db.query(SchoolClass).filter(SchoolClass.school_id == school_id).all()
+    if not classes:
+        return []
+
+    class_ids = [cls.id for cls in classes]
+
+    # Constant-query batch aggregation (eliminates N+1 per-class queries)
+    class_profile_stats = {
+        cid: (int(cnt or 0), int(xp or 0))
+        for cid, cnt, xp in (
+            db.query(
+                StudentProfile.class_id,
+                func.count(StudentProfile.user_id),
+                func.coalesce(func.sum(StudentProfile.xp_score), 0),
+            )
+            .filter(StudentProfile.class_id.in_(class_ids))
+            .group_by(StudentProfile.class_id)
+            .all()
+        )
+    }
+
+    class_accuracy_map = {
+        cid: round(float(avg_acc), 1)
+        for cid, avg_acc in (
+            db.query(StudentProfile.class_id, func.avg(QuizAttempt.accuracy_percentage))
+            .join(QuizAttempt, QuizAttempt.student_user_id == StudentProfile.user_id)
+            .filter(StudentProfile.class_id.in_(class_ids))
+            .group_by(StudentProfile.class_id)
+            .all()
+        )
+        if avg_acc is not None
+    }
+
     leaderboard = []
-
     for cls in classes:
-        profiles = db.query(StudentProfile).filter(StudentProfile.class_id == cls.id).all()
-        student_user_ids = [p.user_id for p in profiles]
-
-        total_xp = sum(p.xp_score for p in profiles)
-        student_count = len(profiles)
-
-        avg_acc = None
-        if student_user_ids:
-            attempts = db.query(QuizAttempt).filter(QuizAttempt.student_user_id.in_(student_user_ids)).all()
-            if attempts:
-                avg_acc = round(sum(a.accuracy_percentage for a in attempts) / len(attempts), 1)
+        student_count, total_xp = class_profile_stats.get(cls.id, (0, 0))
+        avg_acc = class_accuracy_map.get(cls.id)
 
         leaderboard.append({
             "class_id": cls.id,

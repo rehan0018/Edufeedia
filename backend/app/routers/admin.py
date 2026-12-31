@@ -1,8 +1,8 @@
 import datetime
 import hashlib
 import secrets
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.orm import Session, joinedload
 from typing import Dict, Any, List, Optional
 
 from app.database import get_db
@@ -11,22 +11,33 @@ from app.models.models import (
     UserInteraction, Flashcard, Badge, ClassAssignment, School, SchoolClass,
     StaffInvitation
 )
-from app.core.security import get_password_hash, RoleChecker
+from app.core.security import get_password_hash, RoleChecker, normalize_email
 from app.core.tenant_scope import TenantScope
+from app.core.audit_logger import AuditLogger
+from sqlalchemy import func
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 @router.get("/records")
 def get_all_database_records(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(RoleChecker(["school_admin", "admin"])),
     db: Session = Depends(get_db)
 ):
     """
     Returns live database records scoped strictly to the authenticated administrator's school tenant.
-    Super-admins may inspect cross-school records.
+    Bounded with limit/offset pagination and eager joins to prevent unbounded scans and N+1 queries.
     """
-    # 1. Users (scoped via TenantScope)
-    users_db = TenantScope.apply(db.query(User), User, current_user).all()
+    # 1. Users (scoped via TenantScope + bounded)
+    users_db = (
+        TenantScope.apply(db.query(User), User, current_user)
+        .options(joinedload(User.school))
+        .order_by(User.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
     users_list = []
     for u in users_db:
         users_list.append({
@@ -39,8 +50,14 @@ def get_all_database_records(
             "created_at": u.created_at.strftime("%Y-%m-%d %H:%M") if u.created_at else "Recent"
         })
 
-    # 2. Student Profiles & XP (scoped via TenantScope)
-    profiles_db = TenantScope.apply(db.query(StudentProfile), StudentProfile, current_user).all()
+    # 2. Student Profiles & XP (scoped via TenantScope + bounded)
+    profiles_db = (
+        TenantScope.apply(db.query(StudentProfile), StudentProfile, current_user)
+        .options(joinedload(StudentProfile.user), joinedload(StudentProfile.school_class))
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
     student_records = []
     for sp in profiles_db:
         grade = sp.school_class.grade_level if sp.school_class else (sp.grade_level or 10)
@@ -57,8 +74,14 @@ def get_all_database_records(
             "interests": sp.interests or []
         })
 
-    # 3. Content Items & Safety Scores (scoped via TenantScope)
-    content_db = TenantScope.apply(db.query(ContentItem), ContentItem, current_user).all()
+    # 3. Content Items & Safety Scores (scoped via TenantScope + bounded)
+    content_db = (
+        TenantScope.apply(db.query(ContentItem), ContentItem, current_user)
+        .order_by(ContentItem.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
     content_list = []
     for c in content_db:
         content_list.append({
@@ -105,8 +128,8 @@ def get_all_database_records(
             "created_at": inter.created_at.strftime("%Y-%m-%d %H:%M") if inter.created_at else "Recent"
         })
 
-    # 6. Flashcards
-    flashcards_db = db.query(Flashcard).all()
+    # 6. Flashcards (global syllabus items; keep read-only for school admins)
+    flashcards_db = db.query(Flashcard).limit(100).all()
     flashcards_list = [{
         "id": f.id,
         "subject": f.subject,
@@ -133,9 +156,9 @@ def get_all_database_records(
         "flashcards": flashcards_list
     }
 
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr
-from app.core.excel_exporter import sync_database_to_excel
+from app.core.excel_exporter import export_database_to_excel_bytes
 from app.core.security import get_current_user, RoleChecker
 from app.core.redis_client import redis_client
 from app.core.email_service import email_service
@@ -145,6 +168,7 @@ class TeacherInviteRequest(BaseModel):
     email: EmailStr
     first_name: str
     last_name: str
+    school_id: Optional[str] = None
     class_ids: Optional[List[str]] = []
 
 class SchoolAdminCreateRequest(BaseModel):
@@ -152,6 +176,17 @@ class SchoolAdminCreateRequest(BaseModel):
     first_name: str
     last_name: str
     school_id: str
+
+class SchoolCreateRequest(BaseModel):
+    name: str
+    domain: str
+    address: Optional[str] = None
+
+class SchoolClassCreateRequest(BaseModel):
+    school_id: Optional[str] = None
+    grade_level: int
+    section_name: str
+    academic_year: str = "2026-2027"
 
 @router.post("/invite-teacher")
 def invite_teacher(
@@ -161,9 +196,10 @@ def invite_teacher(
 ):
     """
     School Admin / Platform Admin endpoint to invite a certified teacher into the tenant boundary.
-    Generates an encrypted invitation token and delivers it via transactional email.
+    Platform admins without a school_id MUST explicitly provide school_id.
     """
-    existing = db.query(User).filter(User.email == req.email).first()
+    email_clean = normalize_email(str(req.email))
+    existing = db.query(User).filter(func.lower(User.email) == email_clean).first()
     if existing:
         raise HTTPException(status_code=400, detail="User with this email already exists.")
 
@@ -171,24 +207,27 @@ def invite_teacher(
         school_id = current_user.school_id
         if not school_id:
             raise HTTPException(status_code=403, detail="School admin account is not assigned to a school tenant.")
-        if req.class_ids:
-            for cid in req.class_ids:
-                sc = db.query(SchoolClass).filter(SchoolClass.id == cid).first()
-                if not sc or sc.school_id != school_id:
-                    raise HTTPException(status_code=403, detail=f"Access denied: Class {cid} does not belong to your school tenant.")
     else:
-        school_id = current_user.school_id
+        school_id = req.school_id or current_user.school_id
         if not school_id:
-            school = db.query(School).first()
-            school_id = school.id if school else None
+            raise HTTPException(status_code=400, detail="school_id is required when inviting a teacher as platform admin.")
+        school_exists = db.query(School).filter(School.id == school_id).first()
+        if not school_exists:
+            raise HTTPException(status_code=404, detail="Specified school does not exist.")
+
+    if req.class_ids:
+        for cid in req.class_ids:
+            sc = db.query(SchoolClass).filter(SchoolClass.id == cid).first()
+            if not sc or sc.school_id != school_id:
+                raise HTTPException(status_code=403, detail=f"Access denied: Class {cid} does not belong to your school tenant.")
 
     # Create unverified teacher account with random temporary unusable hash
     teacher_user = User(
-        email=req.email,
+        email=email_clean,
         password_hash=get_password_hash(secrets.token_urlsafe(32)),
         role="teacher",
-        first_name=req.first_name,
-        last_name=req.last_name,
+        first_name=req.first_name.strip(),
+        last_name=req.last_name.strip(),
         is_verified=False, # Must activate via invitation token
         school_id=school_id
     )
@@ -222,23 +261,37 @@ def invite_teacher(
     db.add(invitation)
     db.commit()
 
-    # Cache in Redis TTL accelerator
-    redis_client.set(f"invite_token:{invite_token}", teacher_user.id, ex=7 * 86400)
+    # Cache hashed token in Redis TTL accelerator (never plaintext)
+    redis_client.set(f"invite_token_hash:{token_hash}", teacher_user.id, ex=7 * 86400)
 
     school_obj = db.query(School).filter(School.id == school_id).first()
     school_name = school_obj.name if school_obj else "Partner School"
 
     email_result = email_service.send_staff_invitation(
-        recipient_email=req.email,
+        recipient_email=email_clean,
         role="teacher",
         invitation_token=invite_token,
         school_name=school_name
     )
 
+    try:
+        AuditLogger.log(
+            db=db,
+            actor=current_user,
+            action="INVITE_TEACHER",
+            resource_type="staff_invitation",
+            resource_id=invitation.id,
+            school_id=school_id,
+            status="SUCCESS",
+            reason=f"Invited {email_clean}",
+        )
+    except Exception:
+        pass
+
     return {
         "status": "invitation_dispatched",
         "invitation_id": invitation.id,
-        "email": req.email,
+        "email": email_clean,
         "role": "teacher",
         "school_id": school_id,
         "delivery": email_result["status"]
@@ -253,16 +306,21 @@ def create_school_admin(
     """
     Platform Super-Admin endpoint to establish school administrator credentials.
     """
-    existing = db.query(User).filter(User.email == req.email).first()
+    existing = db.query(User).filter(func.lower(User.email) == normalize_email(str(req.email))).first()
     if existing:
         raise HTTPException(status_code=400, detail="User with this email already exists.")
 
+    school = db.query(School).filter(School.id == req.school_id).first()
+    if not school:
+        raise HTTPException(status_code=404, detail="School not found.")
+
+    email_clean = normalize_email(str(req.email))
     admin_user = User(
-        email=req.email,
+        email=email_clean,
         password_hash=get_password_hash(secrets.token_urlsafe(32)),
         role="school_admin",
-        first_name=req.first_name,
-        last_name=req.last_name,
+        first_name=req.first_name.strip(),
+        last_name=req.last_name.strip(),
         is_verified=False,
         school_id=req.school_id
     )
@@ -286,7 +344,7 @@ def create_school_admin(
     db.add(invitation)
     db.commit()
 
-    redis_client.set(f"invite_token:{invite_token}", admin_user.id, ex=7 * 86400)
+    redis_client.set(f"invite_token_hash:{token_hash}", admin_user.id, ex=7 * 86400)
 
     email_service.send_staff_invitation(
         recipient_email=req.email,
@@ -324,6 +382,113 @@ def revoke_staff_invitation(
     db.commit()
     return {"status": "revoked", "invitation_id": inv.id}
 
+@router.get("/invitations", response_model=List[Dict[str, Any]])
+def list_staff_invitations(
+    current_user: User = Depends(RoleChecker(["school_admin", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Lists staff invitations scoped to the administrator's school tenant."""
+    query = db.query(StaffInvitation)
+    if current_user.role == "school_admin":
+        if not current_user.school_id:
+            return []
+        query = query.filter(StaffInvitation.school_id == current_user.school_id)
+    invs = query.order_by(StaffInvitation.created_at.desc()).limit(100).all()
+    return [
+        {
+            "id": i.id,
+            "email": i.email,
+            "role": i.role,
+            "school_id": i.school_id,
+            "status": i.status,
+            "expires_at": i.expires_at.isoformat() if i.expires_at else None,
+            "created_at": i.created_at.isoformat() if i.created_at else None,
+            "accepted_at": i.accepted_at.isoformat() if i.accepted_at else None,
+            "revoked_at": i.revoked_at.isoformat() if i.revoked_at else None,
+        }
+        for i in invs
+    ]
+
+@router.get("/schools", response_model=List[Dict[str, Any]])
+def list_schools(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(RoleChecker(["school_admin", "admin"])),
+    db: Session = Depends(get_db)
+):
+    if current_user.role == "school_admin":
+        if not current_user.school_id:
+            return []
+        schools = db.query(School).filter(School.id == current_user.school_id).all()
+    else:
+        schools = db.query(School).offset(offset).limit(limit).all()
+    return [
+        {"id": s.id, "name": s.name, "domain": s.domain, "address": s.address}
+        for s in schools
+    ]
+
+@router.post("/schools", status_code=status.HTTP_201_CREATED)
+def create_school(
+    req: SchoolCreateRequest,
+    current_user: User = Depends(RoleChecker(["admin"])),
+    db: Session = Depends(get_db)
+):
+    dom = req.domain.strip().lower()
+    if db.query(School).filter(func.lower(School.domain) == dom).first():
+        raise HTTPException(status_code=409, detail="School domain already exists.")
+    school = School(name=req.name.strip(), domain=dom, address=req.address)
+    db.add(school)
+    db.commit()
+    db.refresh(school)
+    return {"id": school.id, "name": school.name, "domain": school.domain, "address": school.address}
+
+@router.get("/classes", response_model=List[Dict[str, Any]])
+def list_classes(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(RoleChecker(["school_admin", "admin"])),
+    db: Session = Depends(get_db)
+):
+    classes = TenantScope.apply(db.query(SchoolClass), SchoolClass, current_user).offset(offset).limit(limit).all()
+    return [
+        {
+            "id": c.id,
+            "school_id": c.school_id,
+            "grade_level": c.grade_level,
+            "section_name": c.section_name,
+            "academic_year": c.academic_year,
+        }
+        for c in classes
+    ]
+
+@router.post("/classes", status_code=status.HTTP_201_CREATED)
+def create_school_class(
+    req: SchoolClassCreateRequest,
+    current_user: User = Depends(RoleChecker(["school_admin", "admin"])),
+    db: Session = Depends(get_db)
+):
+    school_id = current_user.school_id if current_user.role == "school_admin" else (req.school_id or current_user.school_id)
+    if not school_id:
+        raise HTTPException(status_code=400, detail="school_id is required to create a class.")
+    if not db.query(School).filter(School.id == school_id).first():
+        raise HTTPException(status_code=404, detail="School not found.")
+    sc = SchoolClass(
+        school_id=school_id,
+        grade_level=req.grade_level,
+        section_name=req.section_name.strip().upper(),
+        academic_year=req.academic_year.strip(),
+    )
+    db.add(sc)
+    db.commit()
+    db.refresh(sc)
+    return {
+        "id": sc.id,
+        "school_id": sc.school_id,
+        "grade_level": sc.grade_level,
+        "section_name": sc.section_name,
+        "academic_year": sc.academic_year,
+    }
+
 @router.get("/export-excel")
 def export_database_records_to_excel(
     current_user: User = Depends(RoleChecker(["school_admin", "admin"])),
@@ -332,28 +497,53 @@ def export_database_records_to_excel(
     """
     Authenticated, tenant-scoped administrative on-demand database report.
     """
+    if current_user.role == "school_admin" and not current_user.school_id:
+        raise HTTPException(status_code=403, detail="School admin account is not assigned to a school tenant.")
     school_id = current_user.school_id if current_user.role == "school_admin" else None
-    file_path = sync_database_to_excel(db, school_id=school_id)
-    return FileResponse(
-        path=file_path,
-        filename="edufeedia_database_records.xlsx",
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    excel_stream = export_database_to_excel_bytes(db, school_id=school_id)
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="ADMIN_EXCEL_EXPORTED",
+        resource_type="school_export",
+        resource_id=school_id or "platform",
+        school_id=school_id,
+        status="SUCCESS",
+        reason="Administrator exported tenant-scoped Excel workbook.",
+    )
+    return StreamingResponse(
+        excel_stream,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="edufeedia_database_records.xlsx"'},
     )
 
 @router.get("/exports/students", response_model=List[Dict[str, Any]])
 def export_students_json(
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(RoleChecker(["school_admin", "admin"])),
     db: Session = Depends(get_db)
 ):
     """
     Export student academic roster strictly scoped to the administrator's school tenant.
     """
-    school_id = current_user.school_id if current_user.role == "school_admin" else None
-    query = db.query(StudentProfile).join(User, StudentProfile.user_id == User.id)
-    if school_id:
-        query = query.filter(User.school_id == school_id)
-    
-    profiles = query.all()
+    profiles = (
+        TenantScope.apply(db.query(StudentProfile), StudentProfile, current_user)
+        .options(joinedload(StudentProfile.user), joinedload(StudentProfile.school_class))
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="ADMIN_STUDENTS_EXPORTED",
+        resource_type="school_export",
+        resource_id=current_user.school_id or "platform",
+        school_id=current_user.school_id,
+        status="SUCCESS",
+        reason=f"Exported {len(profiles)} student roster records.",
+    )
     return [
         {
             "student_id": sp.user_id,
@@ -372,18 +562,32 @@ def export_students_json(
 
 @router.get("/exports/learning", response_model=List[Dict[str, Any]])
 def export_learning_metrics_json(
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(RoleChecker(["school_admin", "admin"])),
     db: Session = Depends(get_db)
 ):
     """
     Export aggregate quiz and progress metrics strictly scoped to the administrator's school tenant.
     """
-    school_id = current_user.school_id if current_user.role == "school_admin" else None
-    query = db.query(QuizAttempt).join(User, QuizAttempt.student_user_id == User.id)
-    if school_id:
-        query = query.filter(User.school_id == school_id)
-
-    attempts = query.order_by(QuizAttempt.completed_at.desc()).limit(200).all()
+    attempts = (
+        TenantScope.apply(db.query(QuizAttempt), QuizAttempt, current_user)
+        .options(joinedload(QuizAttempt.student))
+        .order_by(QuizAttempt.completed_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    AuditLogger.log(
+        db=db,
+        actor=current_user,
+        action="ADMIN_LEARNING_EXPORTED",
+        resource_type="school_export",
+        resource_id=current_user.school_id or "platform",
+        school_id=current_user.school_id,
+        status="SUCCESS",
+        reason=f"Exported {len(attempts)} learning metric records.",
+    )
     return [
         {
             "attempt_id": qa.id,

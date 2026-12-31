@@ -130,7 +130,7 @@ class TestRedTeamSecurity(unittest.TestCase):
 
     @classmethod
     def _get_or_create_school_cls(cls, name: str, domain: str) -> School:
-        s = cls.db.query(School).filter(School.name == name).first()
+        s = cls.db.query(School).filter((School.domain == domain) | (School.name == name)).first()
         if not s:
             s = School(name=name, domain=domain)
             cls.db.add(s)
@@ -513,7 +513,8 @@ class TestRedTeamSecurity(unittest.TestCase):
             "password": "AnyPassword!"
         })
         self.assertEqual(res.status_code, 401)
-        self.assertIn("google", res.json()["detail"].lower())
+        # Uniform error message prevents account/provider enumeration (C25)
+        self.assertIn("incorrect email or password", res.json()["detail"].lower())
 
     # =========================================================================
     # 6. AI SOCRATIC TUTOR SAFETY & PROVENANCE CITATIONS
