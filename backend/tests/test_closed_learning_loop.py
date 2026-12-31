@@ -276,7 +276,10 @@ class TestClosedLearningLoop(unittest.TestCase):
 
         # 1. Complete Onboarding for a 14-year-old minor
         today = datetime.date.today()
-        dob = datetime.date(today.year - 14, today.month, today.day)
+        try:
+            dob = today.replace(year=today.year - 14)
+        except ValueError:  # 29 February: the earlier year has no 29th, so use the 28th
+            dob = today.replace(year=today.year - 14, day=28)
         onboard_res = StudentLifecycleService.complete_onboarding(
             db=self.db,
             user_id=student.id,
